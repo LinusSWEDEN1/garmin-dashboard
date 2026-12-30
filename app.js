@@ -1,0 +1,878 @@
+/* Pulse: phone-first recovery dashboard. No dependencies, no build step. */
+(function () {
+'use strict';
+
+/* ================= config & rules ================= */
+const CFG = window.CONFIG || {};
+const BASE = (CFG.SUPABASE_URL || '').replace(/\/+$/, '');
+const KEY = CFG.SUPABASE_PUBLISHABLE_KEY || '';
+const LIVE_OK = !!(BASE && KEY);
+
+// Hypotheses, not validated science. Tune after you have 4+ weeks of your own data.
+const RULES = {
+  version: '0.1',
+  window: 28,          // days of history used for your personal baseline
+  minBase: 5,          // min baseline points before a signal can be judged
+  minPreview: 7,       // days before a low-confidence verdict appears
+  minLive: 14,         // days before the verdict counts as live
+  zFlag: 1.0,          // robust z-score (in the "worse" direction) that flags a signal
+  zBad: 2.0,           // strongly off
+  sleepHardMin: 5.5 * 3600,
+  spike: 1.5,          // this week's load vs typical week
+};
+
+/* ================= tiny helpers ================= */
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const isNum = v => typeof v === 'number' && isFinite(v);
+const num = v => (isNum(v) ? v : null);
+const pad = n => String(n).padStart(2, '0');
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem('pulse.' + k)); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem('pulse.' + k, JSON.stringify(v)); } catch (e) { /* quota */ } },
+  del(k) { try { localStorage.removeItem('pulse.' + k); } catch (e) { /* ignore */ } },
+};
+function todayISO() { const d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function addDays(iso, n) { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function dow(iso) { return (new Date(iso + 'T00:00:00Z').getUTCDay() + 6) % 7; } // Monday = 0
+const DN = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const fmtDay = iso => DN[dow(iso)] + ' ' + parseInt(iso.slice(8), 10);
+const fmtDate = iso => DN[dow(iso)] + ' ' + parseInt(iso.slice(8), 10) + ' ' + MN[parseInt(iso.slice(5, 7), 10) - 1];
+const fmtDur = s => { if (!isNum(s)) return '–'; const m = Math.round(s / 60), h = Math.floor(m / 60); return h ? h + 'h ' + pad(m % 60) + 'm' : (m % 60) + 'm'; };
+const fmtDurS = s => { if (!isNum(s)) return '–'; return (s / 3600).toFixed(1).replace(/\.0$/, '') + 'h'; };
+const fmtClock = m => { if (!isNum(m)) return '–'; m = ((Math.round(m) % 1440) + 1440) % 1440; return pad(Math.floor(m / 60)) + ':' + pad(m % 60); };
+const sgn = v => (v > 0 ? '+' : v < 0 ? '−' : '±');
+
+function quant(sorted, q) {
+  if (!sorted.length) return null;
+  const p = (sorted.length - 1) * q, lo = Math.floor(p), hi = Math.ceil(p);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (p - lo);
+}
+function baseline(vals) {
+  const v = vals.filter(isNum).sort((a, b) => a - b);
+  if (!v.length) return { n: 0 };
+  const med = quant(v, 0.5);
+  const dev = v.map(x => Math.abs(x - med)).sort((a, b) => a - b);
+  return { n: v.length, med, mad: quant(dev, 0.5), p25: quant(v, 0.25), p75: quant(v, 0.75), min: v[0], max: v[v.length - 1] };
+}
+const avg = a => { const v = a.filter(isNum); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
+
+/* ================= auth + REST (no SDK, no CDN) ================= */
+const auth = {
+  s: store.get('session'),
+  save(j) {
+    this.s = { access: j.access_token, refresh: j.refresh_token, exp: Date.now() + (j.expires_in || 3600) * 1000 - 30000, email: (j.user && j.user.email) || (this.s && this.s.email) || '' };
+    store.set('session', this.s);
+  },
+  async login(email, password) {
+    const r = await fetch(BASE + '/auth/v1/token?grant_type=password', { method: 'POST', headers: { apikey: KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error_description || j.msg || 'Sign-in failed');
+    this.save(j);
+  },
+  async refresh() {
+    if (!this.s || !this.s.refresh) throw new Error('signed out');
+    const r = await fetch(BASE + '/auth/v1/token?grant_type=refresh_token', { method: 'POST', headers: { apikey: KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: this.s.refresh }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { this.out(); throw new Error('Session expired'); }
+    this.save(j);
+  },
+  async token() {
+    if (!this.s) throw new Error('signed out');
+    if (Date.now() > this.s.exp) await this.refresh();
+    return this.s.access;
+  },
+  out() { this.s = null; store.del('session'); store.del('model'); },
+};
+async function rest(path) {
+  const go = async () => fetch(BASE + '/rest/v1/' + path, { headers: { apikey: KEY, Authorization: 'Bearer ' + (await auth.token()) } });
+  let r = await go();
+  if (r.status === 401) { await auth.refresh(); r = await go(); }
+  if (!r.ok) throw new Error('Data request failed (' + r.status + ')');
+  return r.json();
+}
+async function loadLive() {
+  const since = addDays(todayISO(), -75);
+  const [daily, acts, lock] = await Promise.all([
+    rest('raw_daily?select=day,endpoint,seq,payload&day=gte.' + since + '&order=day.asc&limit=1000'),
+    rest('raw_activities?select=payload&start_local=gte.' + since + 'T00:00:00&order=start_local.desc&limit=300'),
+    loadLockin().catch(e => ({ state: 'err', msg: e.message })),
+  ]);
+  const m = buildModel(daily, acts.map(a => a.payload));
+  m.lockin = lock;
+  return m;
+}
+
+/* ================= Lock-in Tracker (read-only, your own rows only) ================= */
+const LK = { url: (CFG.LOCKIN_URL || '').replace(/\/+$/, ''), key: CFG.LOCKIN_KEY || '', name: (CFG.LOCKIN_NAME || '').trim(), table: CFG.LOCKIN_TABLE || '' };
+const LK_ON = !!(LK.url && LK.key && LK.name);
+const LK_COLS = {
+  person: ['name', 'user', 'user_name', 'username', 'who', 'person', 'player', 'member', 'athlete', 'participant'],
+  date: ['date', 'workout_date', 'logged_at', 'created_at', 'day', 'timestamp', 'ts', 'inserted_at'],
+  cat: ['category', 'type', 'activity', 'kind', 'workout_type', 'sport'],
+  rpe: ['rpe'],
+  run: ['run_type', 'runtype', 'run_kind', 'runkind', 'subtype'],
+};
+const LK_TABLES = ['workouts', 'workout_logs', 'workout_log', 'workout', 'logs', 'log', 'entries', 'lock_ins', 'lockins', 'activities', 'sessions'];
+async function lk(path) {
+  const h = { apikey: LK.key };
+  if (!LK.key.startsWith('sb_')) h.Authorization = 'Bearer ' + LK.key;
+  const r = await fetch(LK.url + '/rest/v1/' + path, { headers: h });
+  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
+  return r.json();
+}
+const lkPick = (row, list) => { const keys = Object.keys(row); for (const c of list) { const k = keys.find(x => x.toLowerCase() === c); if (k) return k; } return null; };
+function lkDate(v) {
+  if (v == null) return null;
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
+  const d = new Date(v); if (isNaN(d)) return null;
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+}
+function lkCat(v) {
+  const t = String(v || '').toLowerCase();
+  return /gym|strength|weight|lift/.test(t) ? 'gym' : /run/.test(t) ? 'run' : /swim/.test(t) ? 'swim' : /spin|cycl|bike|ride/.test(t) ? 'spin' : 'other';
+}
+async function loadLockin() {
+  if (!LK_ON) return { state: 'off' };
+  const tried = []; let found = null, emptyHit = null;
+  for (const t of (LK.table ? [LK.table] : LK_TABLES)) {
+    try { const rows = await lk(t + '?select=*&limit=1'); tried.push(t + ':ok'); if (rows.length) { found = { t, row: rows[0] }; break; } if (!emptyHit) emptyHit = t; }
+    catch (e) { tried.push(t + ':' + (e.status || 'err')); }
+  }
+  if (!found) return { state: 'err', msg: emptyHit ? 'Table "' + emptyHit + '" returned no rows (empty, or hidden by access rules).' : 'No matching table found. Tried ' + tried.join(', ') + '. Set LOCKIN_TABLE in config.js.', tried };
+  const col = { person: lkPick(found.row, LK_COLS.person), date: lkPick(found.row, LK_COLS.date), cat: lkPick(found.row, LK_COLS.cat), rpe: lkPick(found.row, LK_COLS.rpe), run: lkPick(found.row, LK_COLS.run) };
+  if (!col.person || !col.date || !col.rpe) return { state: 'err', table: found.t, msg: 'Could not map columns in "' + found.t + '". Columns found: ' + Object.keys(found.row).join(', '), cols: col };
+  const rows = await lk(found.t + '?select=*&' + encodeURIComponent(col.person) + '=ilike.' + encodeURIComponent(LK.name) + '&order=' + encodeURIComponent(col.date) + '.desc&limit=500');
+  const since = addDays(todayISO(), -120);
+  const entries = rows.map(r => ({ date: lkDate(r[col.date]), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: isNum(Number(r[col.rpe])) && r[col.rpe] !== null && r[col.rpe] !== '' ? Number(r[col.rpe]) : null }))
+    .filter(e => e.date && e.date >= since);
+  if (!rows.length) {
+    let seen = []; try { seen = Array.from(new Set((await lk(found.t + '?select=' + encodeURIComponent(col.person) + '&limit=40')).map(r => r[col.person]))).slice(0, 6); } catch (e) { /* ignore */ }
+    return { state: 'err', table: found.t, cols: col, msg: 'No rows for "' + LK.name + '" in column "' + col.person + '".' + (seen.length ? ' Values seen there: ' + seen.join(', ') + '.' : '') };
+  }
+  return { state: 'ok', table: found.t, cols: col, entries };
+}
+
+/* ---------- RPE: match to Garmin sessions, regression, scorecard ---------- */
+const CATMAP = {
+  gym: ['strength_training', 'indoor_cardio', 'hiit', 'cardio', 'fitness_equipment', 'training'],
+  run: ['running', 'trail_running', 'treadmill_running', 'track_running', 'virtual_run'],
+  swim: ['swimming', 'lap_swimming', 'open_water_swimming', 'pool_swimming'],
+  spin: ['cycling', 'indoor_cycling', 'road_biking', 'mountain_biking', 'virtual_ride', 'gravel_cycling', 'spin'],
+};
+function linreg(pts) {
+  const n = pts.length; if (n < 2) return null;
+  const mx = avg(pts.map(p => p.x)), my = avg(pts.map(p => p.y)); let sxx = 0, sxy = 0, syy = 0;
+  pts.forEach(p => { sxx += (p.x - mx) * (p.x - mx); sxy += (p.x - mx) * (p.y - my); syy += (p.y - my) * (p.y - my); });
+  if (sxx < 0.5) return null;
+  const b = sxy / sxx; return { a: my - b * mx, b, r: syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0, n };
+}
+function enrich(m) {
+  m.rpe = { sessions: [], unmatched: 0, reg: null };
+  const L = m.lockin; if (!L || L.state !== 'ok') return;
+  const used = new Set();
+  L.entries.filter(e => isNum(e.rpe)).sort((a, b) => (a.date < b.date ? -1 : 1)).forEach(e => {
+    const types = CATMAP[e.cat];
+    const c = m.acts.filter(a => a.date === e.date && !used.has(a.id) && (e.cat === 'other' || (types && types.includes(a.type))));
+    if (!c.length) { m.rpe.unmatched++; return; }
+    c.sort((x, y) => (y.dur || 0) - (x.dur || 0));
+    const a = c[0]; used.add(a.id);
+    const min = (a.dur || 0) / 60;
+    m.rpe.sessions.push({ act: a, entry: e, srpe: Math.round(e.rpe * min), lpm: min > 0 ? a.load / min : null });
+  });
+  const pts = m.rpe.sessions.filter(s => isNum(s.lpm)).map(s => ({ x: s.lpm, y: s.entry.rpe }));
+  if (pts.length >= 8) m.rpe.reg = linreg(pts);
+}
+const rpeOf = (m, actId) => (m.rpe ? m.rpe.sessions.find(s => s.act.id === actId) : null);
+function feltText(m, s) {
+  const reg = m.rpe && m.rpe.reg; if (!reg || !isNum(s.lpm)) return null;
+  const res = s.entry.rpe - (reg.a + reg.b * s.lpm);
+  return { res, text: res >= 0.7 ? 'Felt ' + res.toFixed(1) + ' harder than usual' : res <= -0.7 ? 'Felt ' + Math.abs(res).toFixed(1) + ' easier than usual' : 'Felt as expected', cls: res >= 1.5 ? 'bad' : res >= 0.7 ? 'warn' : res <= -0.7 ? 'up' : '' };
+}
+function scorecard(m) {
+  const R = m.rpe; if (!R || !R.reg) return { n: 0, groups: {} };
+  const g = {}; let n = 0;
+  R.sessions.forEach(s => {
+    if (!isNum(s.lpm)) return; const idx = m.days.findIndex(d => d.date === s.act.date); if (idx < 0) return;
+    const ev = evaluate(m, idx); if (!ev || ev.state !== 'live' || !ev.tier) return;
+    (g[ev.tier] = g[ev.tier] || []).push(s.entry.rpe - (R.reg.a + R.reg.b * s.lpm)); n++;
+  });
+  return { n, groups: g };
+}
+function scatter(pts, reg) {
+  const w = 340, h = 200, L = 28, R = 10, T = 10, B = 28, cid = ++UID;
+  const xs = pts.map(p => p.x), lo = Math.min(...xs) - 0.2, hi = Math.max(...xs) + 0.2;
+  const X = v => L + (w - L - R) * (v - lo) / (hi - lo || 1), Y = v => T + (h - T - B) * (1 - (v - 1) / 9);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '">';
+  [2, 4, 6, 8, 10].forEach(v => { s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '" stroke="rgba(255,255,255,.06)"/><text class="ax" x="' + (L - 6) + '" y="' + (Y(v) + 3).toFixed(1) + '" text-anchor="end">' + v + '</text>'; });
+  if (reg) { const y0 = clamp(reg.a + reg.b * lo, 1, 10), y1 = clamp(reg.a + reg.b * hi, 1, 10); s += '<line x1="' + X(lo).toFixed(1) + '" y1="' + Y(y0).toFixed(1) + '" x2="' + X(hi).toFixed(1) + '" y2="' + Y(y1).toFixed(1) + '" stroke="rgba(52,245,197,.7)" stroke-width="2" stroke-dasharray="5 4"/>'; }
+  pts.forEach(p => { s += '<circle cx="' + X(p.x).toFixed(1) + '" cy="' + Y(p.y).toFixed(1) + '" r="5.5" fill="#7a7cff" fill-opacity=".85" stroke="#fff" stroke-opacity=".6" style="filter:drop-shadow(0 0 5px #7a7cff)"/>'; });
+  s += '<text class="ax" x="' + ((L + w - R) / 2) + '" y="' + (h - 6) + '" text-anchor="middle">Effort from heart rate (load per minute) →</text><line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.4)" style="display:none"/>';
+  CH[cid] = { w, items: pts.map(p => ({ x: X(p.x), text: p.label + ' · RPE ' + p.y })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div>';
+}
+function rpeCard() {
+  const m = S.model, L = m.lockin, R = m.rpe, ev = S.ev;
+  if (S.source !== 'demo' && !LK_ON) return '<div class="card why" style="--i:2"><h3>Felt vs measured</h3>Add your Lock-in Tracker details to <b>config.js</b> to compare how sessions felt (RPE) with what your heart rate says.</div>';
+  if (!L || L.state === 'off') return '';
+  if (L.state === 'err') return '<div class="card why" style="--i:2"><h3>Felt vs measured</h3><b>Lock-in Tracker is not connected.</b> ' + esc(L.msg || '') + ' <button data-open="settings" style="color:#fff;text-decoration:underline;display:inline">Details</button></div>';
+  const n = R.sessions.length, wsd = weekStart(ev.day.date), since14 = addDays(ev.day.date, -13);
+  const wk = R.sessions.filter(s => s.act.date >= wsd).reduce((a, s) => a + s.srpe, 0), r14 = avg(R.sessions.filter(s => s.act.date >= since14).map(s => s.entry.rpe));
+  let h = '<div class="card" style="--i:2"><h3>Felt vs measured</h3><div class="stats3"><div><b>' + n + '</b><span>Matched</span></div><div><b>' + (r14 == null ? '–' : r14.toFixed(1)) + '</b><span>Avg RPE 14d</span></div><div><b>' + wk + '</b><span>RPE load wk</span></div></div>';
+  if (n >= 4) h += '<div style="margin-top:14px">' + scatter(R.sessions.filter(s => isNum(s.lpm)).map(s => ({ x: s.lpm, y: s.entry.rpe, label: fmtDay(s.act.date) + ' ' + actLabel(s.act) })), R.reg) + '</div>';
+  h += '<div class="muted" style="margin-top:10px">' + (R.reg ? 'Your RPE rises about ' + R.reg.b.toFixed(1) + ' points per extra unit of heart rate effort' + (R.reg.r < 0.3 ? ', but the link is weak so far.' : '.') + ' Sessions above the dashed line felt harder than usual for the effort.' : n < 8 ? 'Collecting matched sessions: ' + n + ' of 8 needed to learn how your RPE relates to your heart rate.' : 'Not enough spread in effort yet to fit a relationship.') + '</div>';
+  if (R.unmatched) h += '<div class="dim" style="margin-top:6px">' + R.unmatched + ' logged session' + (R.unmatched > 1 ? 's' : '') + ' had no matching watch recording that day.</div>';
+  return h + '</div>';
+}
+
+/* ================= model: raw Garmin JSON -> daily records ================= */
+const pct = v => (isNum(v) ? (v <= 1.5 ? v * 100 : v) : null);
+const clockMin = ms => { if (!isNum(ms)) return null; const d = new Date(ms); return d.getHours() * 60 + d.getMinutes(); }; // GMT ms shown in device local time
+
+function parseBB(p) {
+  let ti = 0, li = 1;
+  const desc = p.bodyBatteryValueDescriptorDTOList;
+  if (Array.isArray(desc)) for (const d of desc) {
+    const k = String(d.bodyBatteryValueDescriptorKey || '').toLowerCase();
+    if (k.includes('timestamp')) ti = d.bodyBatteryValueDescriptorIndex;
+    else if (k.includes('level')) li = d.bodyBatteryValueDescriptorIndex;
+  }
+  return (p.bodyBatteryValuesArray || []).filter(r => Array.isArray(r) && isNum(r[ti]) && isNum(r[li])).map(r => ({ t: r[ti], v: r[li] }));
+}
+function parseActivity(p) {
+  const z = [1, 2, 3, 4, 5].map(i => num(p['hrTimeInZone_' + i]) || 0);
+  const load = z.reduce((s, sec, i) => s + (sec / 60) * (i + 1), 0); // Edwards TRIMP: minutes in zone x zone number
+  const st = String(p.startTimeLocal || '');
+  return {
+    id: p.activityId, date: st.slice(0, 10), start: st, type: (p.activityType && p.activityType.typeKey) || 'other', name: p.activityName || '',
+    dur: num(p.duration), dist: num(p.distance), avgHr: num(p.averageHR), maxHr: num(p.maxHR), zones: z, load: Math.round(load), kcal: num(p.calories), elev: num(p.elevationGain),
+  };
+}
+function buildModel(rows, actPayloads) {
+  const by = {};
+  const get = d => by[d] || (by[d] = { date: d });
+  for (const r of rows) {
+    const p = r.payload || {}, o = get(r.day);
+    if (r.endpoint === 'daily-summaries') {
+      const hr = p.heartRate || {}, bb = p.bodyBattery || {}, st = p.stress || {}, rs = p.respiration || {}, mv = (p.movement || {}).steps || {}, im = p.intensityMinutes || {}, cal = p.calories || {};
+      o.rhr = isNum(hr.restingValue) && hr.restingValue > 0 ? hr.restingValue : null; o.hrMin = num(hr.minValue); o.hrMax = num(hr.maxValue);
+      o.bbMax = num(bb.maxValue); o.bbMin = num(bb.minValue); o.bbCharged = num(bb.chargedValue); o.bbDrained = num(bb.drainedValue); o.bbNow = num(bb.latestValue);
+      o.stress = num(st.avgLevel); o.stressHigh = pct(st.highStressProportion); o.stressRest = pct(st.restProportion);
+      o.respDay = num(rs.avgValue); o.steps = num(mv.value); o.stepGoal = num(mv.goal);
+      o.imMod = num(im.moderate); o.imVig = num(im.vigorous); o.imGoal = num(im.goal); o.kcal = num(cal.burnedTotal);
+    } else if (r.endpoint === 'sleep-summaries') {
+      const deep = num(p.deepSleepSeconds) || 0, light = num(p.lightSleepSeconds) || 0, rem = num(p.remSleepSeconds) || 0;
+      let total = deep + light + rem; if (!total) total = num(p.sleepTimeSeconds);
+      if (total) o.sleep = {
+        total, deep, light, rem, awake: num(p.awakeSleepSeconds) || 0, nap: num(p.napTimeSeconds) || 0,
+        resp: num(p.averageRespirationValue), respLo: num(p.lowestRespirationValue), respHi: num(p.highestRespirationValue),
+        bedMin: clockMin(p.sleepStartTimestampGMT), wakeMin: clockMin(p.sleepEndTimestampGMT),
+      };
+      if (o.sleep && isNum(o.sleep.bedMin)) o.sleep.bedRel = (o.sleep.bedMin - 720 + 1440) % 1440; // minutes after noon, so 23:30 and 00:30 sit close together
+    } else if (r.endpoint === 'body-battery') {
+      if (o.bbCharged == null) o.bbCharged = num(p.charged);
+      if (o.bbDrained == null) o.bbDrained = num(p.drained);
+      const s = parseBB(p); if (s.length) o.bbSeries = s;
+    } else if (r.endpoint === 'vo2-max') {
+      const g = p.generic || p; if (isNum(g.vo2MaxValue) && (o.vo2 == null || p.generic)) o.vo2 = g.vo2MaxValue;
+    }
+  }
+  const days = Object.values(by).sort((a, b) => (a.date < b.date ? -1 : 1));
+  days.forEach((d, i) => { if (i < days.length - 4) delete d.bbSeries; });
+  const acts = (actPayloads || []).filter(p => p && p.activityId).map(parseActivity).sort((a, b) => (a.start < b.start ? 1 : -1));
+  const loadBy = {}; acts.forEach(a => { loadBy[a.date] = (loadBy[a.date] || 0) + a.load; });
+  return { days, acts, loadBy, built: Date.now() };
+}
+
+/* ================= signals, baselines, verdict ================= */
+const SIG = [
+  { key: 'rhr', label: 'Resting HR', short: 'RHR', unit: 'bpm', worse: 1, floor: 2, val: d => d.rhr, fmt: v => String(Math.round(v)), ax: v => Math.round(v), color: '#ff5f8d',
+    why: 'Resting heart rate that sits above your own normal is one of the oldest and most reliable signs of accumulated fatigue, illness or poor sleep.' },
+  { key: 'sleep', label: 'Sleep', short: 'Sleep', unit: '', worse: -1, floor: 1800, val: d => d.sleep && d.sleep.total, fmt: fmtDur, ax: fmtDurS, color: '#7a5cff',
+    why: 'Total time asleep (light, deep and REM) against your usual. Anything under 5h 30m counts as a flag whatever your baseline says.' },
+  { key: 'bb', label: 'Body Battery', short: 'Battery', unit: '', worse: -1, floor: 8, val: d => d.bbMax, fmt: v => String(Math.round(v)), ax: v => Math.round(v), color: '#34f5c5',
+    why: "The day's peak Body Battery, which in practice is how full you were after the night. Garmin's own estimate, built from heart rate, stress and activity." },
+  { key: 'stress', label: 'Stress', short: 'Stress', unit: '', worse: 1, floor: 5, val: (d, p) => p && p.stress, base: d => d.stress, fmt: v => String(Math.round(v)), ax: v => Math.round(v), color: '#ffc24b', prior: true,
+    why: "Yesterday's average stress level (0 to 100), measured from heart rate variability on the watch. Yesterday is used because today is still in progress." },
+  { key: 'resp', label: 'Sleep breathing', short: 'Breathing', unit: 'br/min', worse: 1, floor: 1, val: d => d.sleep && d.sleep.resp, fmt: v => v.toFixed(1), ax: v => v.toFixed(0), color: '#5ab8ff', support: true,
+    why: 'Average breathing rate during sleep. A sustained rise together with a higher resting heart rate is a classic early sign that you are fighting something off. It only counts alongside resting HR.' },
+];
+const SIGK = Object.fromEntries(SIG.map(s => [s.key, s]));
+const TIERS = {
+  push: { cls: 't-push', name: 'PUSH', sub: 'Good day for a hard session', ico: '🔥', head: 'Key session', body: 'Intervals, heavy lifting or a long run fits today.' },
+  normal: { cls: 't-normal', name: 'STEADY', sub: 'Train as planned, stay controlled', ico: '🎯', head: 'Planned session', body: 'Stick to the plan and skip any extra volume.' },
+  ease: { cls: 't-ease', name: 'EASE OFF', sub: 'Keep it light today', ico: '🌿', head: 'Easy day', body: 'Zone 1 to 2 or technique work, shorter than usual.' },
+  recover: { cls: 't-recover', name: 'RECOVER', sub: 'Rest and protect your sleep', ico: '🛌', head: 'Recovery day', body: 'Walk, mobility, early night. Skip hard training.' },
+};
+
+function readinessIndex(m) {
+  for (let i = m.days.length - 1; i >= 0; i--) if (m.days[i].sleep) return i;
+  return m.days.length - 1;
+}
+function windowDays(m, i) { const start = addDays(m.days[i].date, -RULES.window); return m.days.filter((d, k) => k < i && d.date >= start); }
+
+function evaluate(m, i) {
+  const day = m.days[i]; if (!day) return null;
+  const prev = m.days[i - 1] && m.days[i - 1].date === addDays(day.date, -1) ? m.days[i - 1] : null;
+  const win = windowDays(m, i);
+  const nBase = win.filter(d => d.sleep || isNum(d.rhr)).length;
+  const sigs = SIG.map(s => {
+    const x = s.val(day, prev);
+    const b = baseline(win.map(d => (s.base ? s.base(d) : s.val(d, null))));
+    const o = { key: s.key, def: s, value: isNum(x) ? x : null, base: b, status: 'none', z: 0, delta: null, scale: null };
+    if (o.value != null && b.n >= RULES.minBase) {
+      o.scale = Math.max(1.4826 * (b.mad || 0), s.floor);
+      o.delta = o.value - b.med;
+      o.z = s.worse * o.delta / o.scale;
+      o.status = o.z >= RULES.zBad ? 'bad' : o.z >= RULES.zFlag ? 'flag' : 'ok';
+    }
+    if (s.key === 'sleep' && o.value != null && o.value < RULES.sleepHardMin) o.status = o.status === 'bad' ? 'bad' : 'flag', o.hard = true;
+    return o;
+  });
+  const core = sigs.filter(s => !s.def.support);
+  const flagged = core.filter(s => s.status === 'flag' || s.status === 'bad');
+  const rhr = sigs[0], resp = sigs[4];
+  const illness = (rhr.status !== 'ok' && rhr.status !== 'none') && (resp.status === 'flag' || resp.status === 'bad');
+  const state = nBase < RULES.minPreview ? 'calibrating' : nBase < RULES.minLive ? 'preview' : 'live';
+  let tier = null, note = '';
+  if (state !== 'calibrating') {
+    const f = flagged.length;
+    tier = (f >= 3 || (illness && f >= 2)) ? 'recover' : f === 2 ? 'ease' : f === 1 ? 'normal' : 'push';
+    if (illness && tier !== 'recover') note = 'Resting HR and breathing are both up: a possible strain or illness signal.';
+  }
+  // load context: a week far above your typical week downgrades a push
+  const wk = weekLoad(m, day.date);
+  if (tier === 'push' && wk.target && wk.done > wk.target * RULES.spike && state === 'live') { tier = 'normal'; note = "This week's training load is already well above your typical week."; }
+  const phrase = {
+    rhr: s => 'Resting HR ' + Math.round(s.value) + ' vs ' + Math.round(s.base.med) + ' usual',
+    sleep: s => s.hard ? 'Only ' + fmtDur(s.value) + ' of sleep' : 'Sleep ' + fmtDur(s.value) + ', ' + fmtDur(Math.abs(s.delta)) + ' under usual',
+    bb: s => 'Body Battery peaked at ' + Math.round(s.value) + ' (usual ' + Math.round(s.base.med) + ')',
+    stress: s => "Yesterday's stress " + Math.round(s.value) + ' vs ' + Math.round(s.base.med) + ' usual',
+  };
+  let reason;
+  if (state === 'calibrating') reason = 'Learning your normal. Your verdict switches on after ' + RULES.minLive + ' days of data.';
+  else if (!flagged.length) reason = 'Every core signal is inside your normal range.';
+  else reason = flagged.sort((a, b) => b.z - a.z).slice(0, 2).map(s => phrase[s.key](s)).join(' · ');
+  if (note) reason += (reason ? ' ' : '') + note;
+  // focus outlook
+  const sl = sigs[1], bbS = sigs[2];
+  let focus = null;
+  if (sl.status !== 'none' && bbS.status !== 'none') {
+    const fl = x => x.status === 'flag' || x.status === 'bad';
+    focus = (fl(sl) && fl(bbS)) ? 'low' : (sl.z < 0.5 && bbS.z < 0.5) ? 'high' : 'mid';
+  }
+  return { day, prev, sigs, core, flagged, state, tier, reason, nBase, focus, week: wk };
+}
+const FOCUS = {
+  high: { name: 'High', body: 'Front-load your hardest thinking. You have the reserves.' },
+  mid: { name: 'Medium', body: 'Do deep work early and add a break after lunch.' },
+  low: { name: 'Low', body: 'Keep demanding thinking short and protect tonight\'s sleep.' },
+};
+function weekStart(iso) { return addDays(iso, -dow(iso)); }
+function weekLoad(m, iso) {
+  const ws = weekStart(iso);
+  let done = 0; for (const k in m.loadBy) if (k >= ws && k <= iso) done += m.loadBy[k];
+  const sums = [];
+  for (let w = 1; w <= 4; w++) {
+    const a = addDays(ws, -7 * w), b = addDays(a, 6);
+    const have = m.days.filter(d => d.date >= a && d.date <= b).length;
+    let s = 0; for (const k in m.loadBy) if (k >= a && k <= b) s += m.loadBy[k];
+    if (have >= 5) sums.push(s);
+  }
+  const target = sums.length >= 2 ? quant(sums.slice().sort((x, y) => x - y), 0.5) : null;
+  return { done: Math.round(done), target: target == null ? null : Math.round(target), ws };
+}
+function makePlan(m, i, ev) {
+  const win = windowDays(m, i);
+  const sl = baseline(win.map(d => d.sleep && d.sleep.total));
+  const wk = baseline(win.slice(-14).map(d => d.sleep && d.sleep.wakeMin));
+  let bed = null, target = null;
+  if (sl.n >= RULES.minBase && wk.n >= RULES.minBase) {
+    target = Math.max(7 * 3600, sl.med);
+    bed = wk.med - (target + 20 * 60) / 60; // 20 min allowance for time awake in bed
+  }
+  return { target, bed, wake: wk.n ? wk.med : null, week: ev.week };
+}
+
+/* ================= demo data (same raw shapes as the real tables) ================= */
+function mulberry(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function demoModel(tier) {
+  const rnd = mulberry(11), g = () => (rnd() + rnd() + rnd() + rnd() - 2) * 1.73;
+  const calib = tier === 'calib'; const N = calib ? 6 : 46;
+  const OFF = {
+    push: { rhr: -2.5, sl: 0.7, bb: 9, st1: -6, rs: -0.3 }, normal: { rhr: 3.4, sl: 0, bb: 0, st1: 0, rs: 0 },
+    ease: { rhr: 4, sl: -1.3, bb: 0, st1: 0, rs: 0 }, recover: { rhr: 6.5, sl: -2.4, bb: -24, st1: 15, rs: 1.9 }, calib: { rhr: 0, sl: 0, bb: 0, st1: 0, rs: 0 },
+  }[tier] || { rhr: 4, sl: -1.3, bb: 0, st1: 0, rs: 0 };
+  const today = todayISO(), rows = [], acts = [], entries = [];
+  for (let k = N - 1; k >= 0; k--) {
+    const date = addDays(today, -k), wkend = dow(date) >= 5;
+    const rhr = Math.round(52 + g() * 1.3 + (k === 0 ? OFF.rhr : 0));
+    const sleepH = 7.25 + g() * 0.55 + (wkend ? 0.25 : 0) + (k === 0 ? OFF.sl : 0);
+    const bbMax = Math.round(clamp(79 + g() * 5 + (k === 0 ? OFF.bb : 0), 20, 100));
+    const stress = Math.round(28 + g() * 4 + (k === 1 ? OFF.st1 : 0));
+    const resp = +(14.3 + g() * 0.35 + (k === 0 ? OFF.rs : 0)).toFixed(1);
+    rows.push({ day: date, endpoint: 'daily-summaries', seq: 0, payload: { calendarDate: date, heartRate: { restingValue: rhr, minValue: rhr - 6, maxValue: 150 + Math.round(g() * 8) }, bodyBattery: { maxValue: bbMax, minValue: 14 + Math.round(g() * 4), chargedValue: bbMax - 20 + Math.round(g() * 4), drainedValue: 66 + Math.round(g() * 6), latestValue: 40 }, stress: { avgLevel: stress, highStressProportion: clamp(0.12 + g() * 0.03, 0.02, 0.4), restProportion: 0.35 }, respiration: { avgValue: Math.round(resp + 1) }, movement: { steps: { value: Math.round(8500 + g() * 2200), goal: 10000 } }, intensityMinutes: { moderate: Math.round(20 + g() * 10), vigorous: Math.round(12 + g() * 8), goal: 150 }, calories: { burnedTotal: Math.round(2650 + g() * 160) } } });
+    const total = sleepH * 3600, deep = total * (0.17 + g() * 0.02), rem = total * (0.22 + g() * 0.025), light = total - deep - rem;
+    const [y, mo, dd] = date.split('-').map(Number);
+    const wake = new Date(y, mo - 1, dd, 6, 30 + Math.round(g() * 14) + (wkend ? 50 : 0)).getTime();
+    const bed = wake - (total * 1000 + 1100000 + Math.round(g() * 600000));
+    rows.push({ day: date, endpoint: 'sleep-summaries', seq: 0, payload: { calendarDate: date, deepSleepSeconds: Math.round(deep), lightSleepSeconds: Math.round(light), remSleepSeconds: Math.round(rem), awakeSleepSeconds: Math.round(900 + g() * 300), sleepTimeSeconds: Math.round(total), averageRespirationValue: resp, lowestRespirationValue: resp - 3, highestRespirationValue: resp + 4, sleepStartTimestampGMT: Math.round(bed), sleepEndTimestampGMT: wake } });
+    if (k < 4) {
+      const ser = [], t0 = wake - 7 * 3600000; let lvl = bbMax - 55;
+      for (let t = t0; t <= wake; t += 900000) { lvl = Math.min(bbMax, lvl + 55 / 28); ser.push([t, Math.round(lvl)]); }
+      const end = k === 0 ? Math.min(Date.now(), wake + 15 * 3600000) : wake + 16 * 3600000; lvl = bbMax;
+      for (let t = wake + 900000; t <= end; t += 900000) { lvl = Math.max(12, lvl - 0.9 - Math.abs(g()) * 0.4); ser.push([t, Math.round(lvl)]); }
+      rows.push({ day: date, endpoint: 'body-battery', seq: 0, payload: { date, charged: bbMax - 20, drained: 66, bodyBatteryValueDescriptorDTOList: [{ bodyBatteryValueDescriptorIndex: 0, bodyBatteryValueDescriptorKey: 'timestamp' }, { bodyBatteryValueDescriptorIndex: 1, bodyBatteryValueDescriptorKey: 'bodyBatteryLevel' }], bodyBatteryValuesArray: ser } });
+    }
+    if (k % 7 === 0) rows.push({ day: date, endpoint: 'vo2-max', seq: 0, payload: { generic: { calendarDate: date, vo2MaxValue: +(45 + (N - k) * 0.03).toFixed(1) } } });
+    if (k > 0 && k % 2 === 0 && !(calib && k > 4)) {
+      const types = ['running', 'strength_training', 'cycling', 'running', 'walking'], ty = types[(k / 2) % types.length | 0];
+      const dur = Math.round(2400 + rnd() * 2400), mix = ty === 'strength_training' ? [.25, .4, .25, .08, .02] : ty === 'walking' ? [.6, .35, .05, 0, 0] : [.1, .42, .3, .14, .04];
+      const p = { activityId: 9000 + k, activityName: { running: 'Easy run', strength_training: 'Strength', cycling: 'Ride', walking: 'Walk' }[ty], activityType: { typeKey: ty }, startTimeLocal: date + ' 17:' + pad(10 + (k % 40)) + ':00', duration: dur, distance: ty === 'strength_training' ? 0 : dur * 3.1, averageHR: Math.round(128 + g() * 6), maxHR: Math.round(168 + g() * 5), calories: Math.round(dur / 60 * 9), elevationGain: Math.round(40 + rnd() * 120) };
+      mix.forEach((f, i) => { p['hrTimeInZone_' + (i + 1)] = Math.round(dur * f); });
+      acts.push(p);
+      const lpm = mix.reduce((a, f, i) => a + f * (i + 1), 0);
+      if (rnd() > 0.12) entries.push({ date, cat: { running: 'run', strength_training: 'gym', cycling: 'spin', walking: 'other' }[ty], runType: '', rpe: clamp(Math.round(0.8 + lpm * 1.6 + 0.35 * (rhr - 52) + g() * 0.7), 1, 10) });
+    }
+  }
+  entries.push({ date: addDays(today, -3), cat: 'gym', runType: '', rpe: 6 });
+  const mm = buildModel(rows, acts);
+  mm.lockin = { state: 'ok', table: 'demo', cols: {}, entries };
+  return mm;
+}
+
+/* ================= charts (hand-rolled SVG) ================= */
+let UID = 0; const CH = {};
+function arcPath(cx, cy, r, a0, a1) { const p = a => [cx + r * Math.sin(a * Math.PI / 180), cy - r * Math.cos(a * Math.PI / 180)]; const [x0, y0] = p(a0), [x1, y1] = p(a1); return 'M' + x0.toFixed(2) + ',' + y0.toFixed(2) + ' A' + r + ',' + r + ' 0 ' + ((a1 - a0) > 180 ? 1 : 0) + ' 1 ' + x1.toFixed(2) + ',' + y1.toFixed(2); }
+function smooth(p) {
+  if (p.length < 2) return '';
+  let d = 'M' + p[0][0].toFixed(1) + ',' + p[0][1].toFixed(1);
+  for (let i = 0; i < p.length - 1; i++) {
+    const p0 = p[i - 1] || p[i], p1 = p[i], p2 = p[i + 1], p3 = p[i + 2] || p2;
+    d += ' C' + (p1[0] + (p2[0] - p0[0]) / 6).toFixed(1) + ',' + (p1[1] + (p2[1] - p0[1]) / 6).toFixed(1) + ' ' + (p2[0] - (p3[0] - p1[0]) / 6).toFixed(1) + ',' + (p2[1] - (p3[1] - p1[1]) / 6).toFixed(1) + ' ' + p2[0].toFixed(1) + ',' + p2[1].toFixed(1);
+  }
+  return d;
+}
+function segs(points) { const out = []; let cur = []; for (const p of points) { if (p) cur.push(p); else { if (cur.length) out.push(cur); cur = []; } } if (cur.length) out.push(cur); return out; }
+function spark(vals, o) {
+  o = o || {}; const w = 135, h = 42, pd = 4, nums = vals.filter(isNum);
+  if (nums.length < 2) return '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '"></svg>';
+  let lo = Math.min(...nums), hi = Math.max(...nums);
+  if (o.band) { lo = Math.min(lo, o.band[0]); hi = Math.max(hi, o.band[1]); }
+  if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
+  const X = i => pd + (w - 2 * pd) * i / (vals.length - 1), Y = v => h - pd - (h - 2 * pd) * (v - lo) / (hi - lo);
+  const pts = vals.map((v, i) => isNum(v) ? [X(i), Y(v)] : null), id = 'g' + (++UID), c = o.color || '#5ab8ff';
+  let s = '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + c + '" stop-opacity=".38"/><stop offset="1" stop-color="' + c + '" stop-opacity="0"/></linearGradient></defs>';
+  if (o.band) s += '<rect x="0" y="' + Y(o.band[1]).toFixed(1) + '" width="' + w + '" height="' + Math.max(3, Y(o.band[0]) - Y(o.band[1])).toFixed(1) + '" rx="3" fill="rgba(255,255,255,.08)"/>';
+  for (const g of segs(pts)) { if (g.length < 2) continue; const d = smooth(g); s += '<path d="' + d + ' L' + g[g.length - 1][0] + ',' + h + ' L' + g[0][0] + ',' + h + ' Z" fill="url(#' + id + ')"/><path d="' + d + '" fill="none" stroke="' + c + '" stroke-width="2" stroke-linecap="round"/>'; }
+  const last = pts.slice().reverse().find(Boolean);
+  if (last) s += '<circle cx="' + last[0].toFixed(1) + '" cy="' + last[1].toFixed(1) + '" r="3.2" fill="' + c + '" style="filter:drop-shadow(0 0 4px ' + c + ')"/>';
+  return s + '</svg>';
+}
+function lineChart(o) {
+  const w = 340, h = o.h || 176, L = 6, R = 6, T = 14, B = 22, pts = o.pts, n = pts.length, nums = pts.map(p => p.v).filter(isNum);
+  if (nums.length < 2) return '<div class="muted" style="padding:18px 0">Not enough data for a chart yet.</div>';
+  let lo = Math.min(...nums), hi = Math.max(...nums);
+  if (o.band) { lo = Math.min(lo, o.band[0]); hi = Math.max(hi, o.band[1]); }
+  const padv = (hi - lo || 1) * 0.12; lo -= padv; hi += padv;
+  const X = i => L + (w - L - R) * i / Math.max(1, n - 1), Y = v => T + (h - T - B) * (1 - (v - lo) / (hi - lo));
+  const id = 'g' + (++UID), c = o.color || '#5ab8ff', cid = ++UID;
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + c + '" stop-opacity=".4"/><stop offset="1" stop-color="' + c + '" stop-opacity="0"/></linearGradient></defs>';
+  for (let k = 0; k < 4; k++) { const v = lo + (hi - lo) * k / 3, y = Y(v); s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,255,255,.06)"/><text class="ax" x="' + (L + 2) + '" y="' + (y - 3).toFixed(1) + '">' + esc((o.ax || (x => Math.round(x)))(v)) + '</text>'; }
+  if (o.band) s += '<rect x="' + L + '" y="' + Y(o.band[1]).toFixed(1) + '" width="' + (w - L - R) + '" height="' + (Y(o.band[0]) - Y(o.band[1])).toFixed(1) + '" rx="6" fill="rgba(52,245,197,.09)" stroke="rgba(52,245,197,.22)" stroke-dasharray="3 4"/>';
+  if (isNum(o.med)) s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + Y(o.med).toFixed(1) + '" y2="' + Y(o.med).toFixed(1) + '" stroke="rgba(255,255,255,.3)" stroke-dasharray="2 5"/>';
+  const xy = pts.map((p, i) => isNum(p.v) ? [X(i), Y(p.v)] : null);
+  for (const g of segs(xy)) { if (g.length < 2) continue; const d = smooth(g); s += '<path d="' + d + ' L' + g[g.length - 1][0].toFixed(1) + ',' + (h - B) + ' L' + g[0][0].toFixed(1) + ',' + (h - B) + ' Z" fill="url(#' + id + ')"/><path d="' + d + '" fill="none" stroke="' + c + '" stroke-width="2.5" stroke-linecap="round" style="filter:drop-shadow(0 0 5px ' + c + '66)"/>'; }
+  pts.forEach((p, i) => { if (p.flag && xy[i]) s += '<circle cx="' + xy[i][0].toFixed(1) + '" cy="' + xy[i][1].toFixed(1) + '" r="3.6" fill="#ffc24b" stroke="#05070d" stroke-width="1.5"/>'; });
+  const last = xy.slice().reverse().find(Boolean);
+  if (last) s += '<circle cx="' + last[0].toFixed(1) + '" cy="' + last[1].toFixed(1) + '" r="4.6" fill="' + c + '" stroke="#fff" stroke-width="1.6" style="filter:drop-shadow(0 0 6px ' + c + ')"/>';
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.5)" style="display:none"/>';
+  [0, Math.floor((n - 1) / 2), n - 1].forEach((i, k) => { s += '<text class="ax" x="' + X(i).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="' + (k === 0 ? 'start' : k === 2 ? 'end' : 'middle') + '">' + esc(pts[i].label) + '</text>'; });
+  CH[cid] = { w, items: pts.map((p, i) => ({ x: X(i), text: p.label + ' · ' + (isNum(p.v) ? (o.fmt || String)(p.v) : 'no data') })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div>';
+}
+function barChart(o) {
+  const w = 340, h = o.h || 150, L = 4, R = 4, T = 16, B = 22, it = o.items, n = it.length, vals = it.map(x => x.v).filter(isNum);
+  if (!vals.length) return '<div class="muted" style="padding:18px 0">Nothing logged yet.</div>';
+  const hi = Math.max(...vals, o.target || 0) * 1.12 || 1, bw = (w - L - R) / n, id = 'g' + (++UID), cid = ++UID, c = o.color || '#5ab8ff';
+  const Y = v => T + (h - T - B) * (1 - v / hi);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + c + '"/><stop offset="1" stop-color="' + c + '" stop-opacity=".25"/></linearGradient></defs>';
+  s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + (h - B) + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.1)"/>';
+  it.forEach((x, i) => {
+    const bx = L + i * bw + bw * 0.18, ww = bw * 0.64;
+    if (isNum(x.v) && x.v > 0) s += '<rect x="' + bx.toFixed(1) + '" y="' + Y(x.v).toFixed(1) + '" width="' + ww.toFixed(1) + '" height="' + Math.max(2, h - B - Y(x.v)).toFixed(1) + '" rx="' + Math.min(6, ww / 2).toFixed(1) + '" fill="' + (x.color ? x.color : 'url(#' + id + ')') + '"' + (x.cur ? ' style="filter:drop-shadow(0 0 6px ' + c + ')"' : '') + '/>';
+    else s += '<rect x="' + bx.toFixed(1) + '" y="' + (h - B - 3) + '" width="' + ww.toFixed(1) + '" height="3" rx="1.5" fill="rgba(255,255,255,.12)"/>';
+    if (n <= 9 || i % 2 === (n - 1) % 2) s += '<text class="ax" x="' + (bx + ww / 2).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="middle">' + esc(x.label) + '</text>';
+  });
+  if (o.target) s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + Y(o.target).toFixed(1) + '" y2="' + Y(o.target).toFixed(1) + '" stroke="rgba(255,255,255,.45)" stroke-dasharray="3 4"/><text class="ax" x="' + (w - R) + '" y="' + (Y(o.target) - 4).toFixed(1) + '" text-anchor="end">typical</text>';
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.4)" style="display:none"/>';
+  CH[cid] = { w, items: it.map((x, i) => ({ x: L + i * bw + bw / 2, text: (x.tip || x.label) + ' · ' + (isNum(x.v) ? (o.fmt || String)(x.v) : 'none') })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div>';
+}
+const STAGE = { deep: '#7a5cff', rem: '#32d4ff', light: '#5a78d6', awake: '#ffb04a' };
+function stageChart(nights) {
+  const w = 340, h = 170, L = 4, R = 4, T = 10, B = 22, n = nights.length;
+  const hi = Math.max(...nights.map(x => x.deep + x.rem + x.light + x.awake)) * 1.05 || 1, bw = (w - L - R) / n, cid = ++UID;
+  const Y = v => T + (h - T - B) * (1 - v / hi);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '"><line x1="' + L + '" x2="' + (w - R) + '" y1="' + (h - B) + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.1)"/>';
+  nights.forEach((x, i) => {
+    const bx = L + i * bw + bw * 0.16, ww = bw * 0.68; let acc = 0;
+    ['deep', 'rem', 'light', 'awake'].forEach(k => { const v = x[k]; if (v > 0) { const y1 = Y(acc + v), y0 = Y(acc); s += '<rect x="' + bx.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + ww.toFixed(1) + '" height="' + Math.max(1, y0 - y1 - 1).toFixed(1) + '" rx="3" fill="' + STAGE[k] + '"/>'; acc += v; } });
+    if (n <= 9 || i % 2 === (n - 1) % 2) s += '<text class="ax" x="' + (bx + ww / 2).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="middle">' + esc(x.label) + '</text>';
+  });
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.4)" style="display:none"/>';
+  CH[cid] = { w, items: nights.map((x, i) => ({ x: L + i * bw + bw / 2, text: x.label + ' · ' + fmtDur(x.deep + x.rem + x.light) + ' (deep ' + fmtDurS(x.deep) + ', REM ' + fmtDurS(x.rem) + ')' })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div><div class="legend"><span><i style="background:' + STAGE.deep + '"></i>Deep</span><span><i style="background:' + STAGE.rem + '"></i>REM</span><span><i style="background:' + STAGE.light + '"></i>Light</span><span><i style="background:' + STAGE.awake + '"></i>Awake</span></div>';
+}
+function bbCurve(series, color) {
+  if (!series || series.length < 3) return '<div class="muted" style="padding:18px 0">Intraday curve not available yet.</div>';
+  const w = 340, h = 170, L = 6, R = 6, T = 12, B = 22, t0 = series[0].t, t1 = series[series.length - 1].t, id = 'g' + (++UID), cid = ++UID;
+  const X = t => L + (w - L - R) * (t - t0) / (t1 - t0 || 1), Y = v => T + (h - T - B) * (1 - v / 100);
+  const xy = series.map(p => [X(p.t), Y(p.v)]), d = smooth(xy);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + color + '" stop-opacity=".5"/><stop offset="1" stop-color="' + color + '" stop-opacity="0"/></linearGradient></defs>';
+  [0, 25, 50, 75, 100].forEach(v => { s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '" stroke="rgba(255,255,255,.06)"/><text class="ax" x="' + (L + 2) + '" y="' + (Y(v) - 3).toFixed(1) + '">' + v + '</text>'; });
+  s += '<path d="' + d + ' L' + xy[xy.length - 1][0].toFixed(1) + ',' + (h - B) + ' L' + xy[0][0].toFixed(1) + ',' + (h - B) + ' Z" fill="url(#' + id + ')"/><path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2.5" style="filter:drop-shadow(0 0 5px ' + color + '88)"/>';
+  const lp = xy[xy.length - 1]; s += '<circle cx="' + lp[0].toFixed(1) + '" cy="' + lp[1].toFixed(1) + '" r="4.6" fill="' + color + '" stroke="#fff" stroke-width="1.6"/>';
+  const first = new Date(t0); const h0 = new Date(t0); h0.setMinutes(0, 0, 0);
+  for (let t = h0.getTime() + 3600000; t < t1; t += 3600000) { const dt = new Date(t); if (dt.getHours() % 4 === 0) s += '<text class="ax" x="' + X(t).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="middle">' + pad(dt.getHours()) + ':00</text>'; }
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.5)" style="display:none"/>';
+  CH[cid] = { w, items: series.filter((p, i) => i % 2 === 0).map(p => ({ x: X(p.t), text: fmtClock(clockMin(p.t)) + ' · ' + p.v })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div>';
+}
+const ZC = ['#4aa8ff', '#34f5c5', '#ffd24b', '#ff8a3d', '#ff4f6d'];
+const zoneStrip = z => { const t = z.reduce((a, b) => a + b, 0) || 1; return '<div class="zones">' + z.map((v, i) => v > 0 ? '<i style="flex:' + (v / t).toFixed(3) + ';background:' + ZC[i] + '"></i>' : '').join('') + '</div>'; };
+function bindCharts(root) {
+  $$('.chart', root).forEach(el => {
+    const meta = CH[el.dataset.cid]; if (!meta) return;
+    const tip = $('.tip', el), cur = $('.cur', el), svg = $('svg', el);
+    const move = e => {
+      const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) * meta.w / r.width;
+      let best = 0, bd = 1e9; meta.items.forEach((it, i) => { const d = Math.abs(it.x - px); if (d < bd) { bd = d; best = i; } });
+      const it = meta.items[best]; el.classList.add('hot');
+      if (cur) { cur.setAttribute('x1', it.x); cur.setAttribute('x2', it.x); cur.style.display = ''; }
+      tip.textContent = it.text; tip.style.left = clamp(it.x * r.width / meta.w, 70, r.width - 70) + 'px';
+    };
+    const off = () => { el.classList.remove('hot'); if (cur) cur.style.display = 'none'; };
+    el.addEventListener('pointerdown', move); el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', off); el.addEventListener('pointerleave', off); el.addEventListener('pointercancel', off);
+  });
+}
+
+/* ================= icons ================= */
+const IC = (p, vb) => '<svg viewBox="' + (vb || '0 0 24 24') + '">' + p + '</svg>';
+const ICON = {
+  today: IC('<path d="M3 12h4l2-6 4 12 2-6h6"/>'),
+  heart: IC('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>'),
+  moon: IC('<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/>'),
+  bolt: IC('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
+  refresh: IC('<path d="M20 11a8 8 0 0 0-14.5-3.5M4 4v4h4M4 13a8 8 0 0 0 14.5 3.5M20 20v-4h-4"/>'),
+  gear: IC('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
+  x: IC('<path d="M6 6l12 12M18 6 6 18"/>'),
+};
+const TRGB = { push: '52,245,197', normal: '90,184,255', ease: '255,170,70', recover: '255,95,141' };
+const ACT_EMOJI = { running: '🏃', trail_running: '🏃', treadmill_running: '🏃', cycling: '🚴', indoor_cycling: '🚴', road_biking: '🚴', walking: '🚶', hiking: '🥾', strength_training: '🏋️', swimming: '🏊', lap_swimming: '🏊', yoga: '🧘' };
+const actLabel = a => a.name || a.type.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
+
+/* ================= state & render ================= */
+const S = { mode: 'login', tab: 'today', model: null, ev: null, plan: null, i: 0, source: '', loading: false, err: '', demo: null, sheet: null };
+const root = $('#app');
+
+function setModel(m, source) {
+  S.model = m; S.source = source; enrich(m);
+  if (m.days.length) { S.i = readinessIndex(m); S.ev = evaluate(m, S.i); S.plan = makePlan(m, S.i, S.ev); } else { S.ev = null; S.plan = null; }
+  if (S.mode === 'app') renderView(); else mountApp();
+}
+function toast(t) { const el = $('.toast'); if (!el) return; el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), 2200); }
+
+function mountApp() {
+  S.mode = 'app';
+  root.innerHTML = '<div class="ptr">Pull to refresh</div><div class="scroll" id="scroll"></div>' +
+    '<nav class="tabbar">' + [['today', 'Today', ICON.today], ['recovery', 'Recovery', ICON.heart], ['sleep', 'Sleep', ICON.moon], ['training', 'Training', ICON.bolt]].map(t => '<button data-tab="' + t[0] + '">' + t[2] + '<span>' + t[1] + '</span></button>').join('') + '</nav>' +
+    '<div class="sheet" id="sheet"><div class="dim-bg" data-act="close"></div><div class="panel"><div class="grab"><i></i></div><div class="shead"><h2></h2><button class="ibtn" data-act="close" aria-label="Close">' + ICON.x + '</button></div><div class="sbody"></div></div></div><div class="toast"></div>';
+  bindGestures();
+  renderView();
+}
+function renderView() {
+  const sc = $('#scroll'); if (!sc) return;
+  const keep = sc.scrollTop;
+  $$('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
+  let h;
+  if (!S.model) h = header('Pulse', 'Loading your data') + '<div class="stack"><div class="skel"></div><div class="skel" style="height:150px"></div><div class="skel"></div></div>';
+  else if (!S.ev) h = header('Pulse', '') + '<div class="card empty"><b>No data yet</b><p>Run the garmin-pull workflow in GitHub, then pull to refresh.</p></div>';
+  else h = ({ today: viewToday, recovery: viewRecovery, sleep: viewSleep, training: viewTraining }[S.tab] || viewToday)();
+  sc.innerHTML = h; sc.scrollTop = keep; post(sc);
+}
+function post(el) {
+  bindCharts(el);
+  if (!matchMedia('(prefers-reduced-motion:reduce)').matches) $$('.cn', el).forEach(n => {
+    const to = parseFloat(n.dataset.count), t0 = performance.now();
+    (function f(t) { const k = clamp((t - t0) / 800, 0, 1), e = 1 - Math.pow(1 - k, 3); n.textContent = Math.round(to * e); if (k < 1) requestAnimationFrame(f); })(t0);
+  });
+}
+function setTab(t) { S.tab = t; renderView(); $('#scroll').scrollTo({ top: 0 }); }
+
+function header(title, sub) {
+  const hr = new Date().getHours(), g = hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
+  let b = '';
+  if (S.source === 'demo') b += '<div class="banner demo">Demo data. Nothing here is real.</div>';
+  if (S.err) b += '<div class="banner">Could not refresh (' + esc(S.err) + '). Showing saved data.</div>';
+  return '<div class="top"><div><h1>' + esc(title === 'greet' ? g : title) + '</h1><small>' + esc(sub) + '</small></div><div class="acts"><button class="ibtn' + (S.loading ? ' spin' : '') + '" data-act="refresh" aria-label="Refresh">' + ICON.refresh + '</button><button class="ibtn" data-open="settings" aria-label="Settings">' + ICON.gear + '</button></div></div>' + b;
+}
+const syncText = () => { const d = new Date(S.model.built); return 'synced ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+const seriesFor = (key, n) => { const def = SIGK[key], get = def.base ? def.base : d => def.val(d, null); return S.model.days.slice(Math.max(0, S.i - n + 1), S.i + 1).map(get); };
+const bandOf = sg => (sg.base.n >= RULES.minBase && sg.scale) ? [sg.base.med - sg.scale, sg.base.med + sg.scale] : null;
+
+function deltaPill(sg) {
+  if (sg.delta == null) return '<span class="delta">building baseline</span>';
+  const d = sg.def, a = Math.abs(sg.delta);
+  if (a < d.floor * 0.25) return '<span class="delta">on usual</span>';
+  const t = d.key === 'sleep' ? fmtDur(a) : d.key === 'resp' ? a.toFixed(1) : String(Math.round(a));
+  const cls = sg.status === 'bad' ? 'bad' : sg.status === 'flag' ? 'warn' : sg.z <= -0.5 ? 'up' : '';
+  return '<span class="delta ' + cls + '">' + (sg.delta > 0 ? '▲' : '▼') + ' ' + t + ' vs usual</span>';
+}
+function tile(key, i) {
+  const sg = S.ev.sigs.find(x => x.key === key), d = sg.def, v = sg.value;
+  const label = d.label, unit = key === 'stress' ? 'yesterday' : d.unit;
+  const val = v == null ? '<span class="muted">–</span>' : key === 'sleep' ? '<span>' + fmtDur(v) + '</span>' : '<span class="cn" data-count="' + Math.round(v) + '">' + Math.round(v) + '</span>' + (unit ? '<small>' + unit + '</small>' : '');
+  return '<button class="card tile tap" style="--i:' + i + '" data-open="' + key + '"><div class="eyebrow">' + label + '</div><div class="val num">' + val + '</div>' + deltaPill(sg) + spark(seriesFor(key, 14), { band: bandOf(sg), color: d.color }) + '</button>';
+}
+
+/* ---------- hero ---------- */
+function hero(ev) {
+  const cal = ev.state === 'calibrating', T = ev.tier ? TIERS[ev.tier] : null;
+  const R = 96; let ring = '';
+  if (cal) {
+    const f = clamp(ev.nBase / RULES.minLive, 0.03, 1), a1 = Math.min(359.9, 360 * f), len = (R * a1 * Math.PI / 180).toFixed(1);
+    ring = '<svg viewBox="0 0 240 240"><defs><linearGradient id="cg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5ab8ff"/><stop offset="1" stop-color="#b07bff"/></linearGradient></defs><circle class="track" cx="120" cy="120" r="' + R + '"/><path class="seg" d="' + arcPath(120, 120, R, 0, a1) + '" style="--len:' + len + ';--k:0;stroke:url(#cg);filter:drop-shadow(0 0 8px rgba(140,130,255,.7))"/></svg>' +
+      '<div class="ringc"><div class="eyebrow">Learning you</div><div class="tier num" style="font-size:40px">Day ' + ev.nBase + '</div><div class="tiersub">of ' + RULES.minLive + ' to unlock your verdict</div></div>';
+  } else {
+    let segsH = '';
+    ev.core.forEach((sg, k) => {
+      const a0 = k * 90 + 6, a1 = a0 + 78, len = (R * 78 * Math.PI / 180).toFixed(1), cls = sg.status === 'flag' ? 'flag' : sg.status === 'bad' ? 'bad' : sg.status === 'ok' ? 'ok' : 'none';
+      segsH += '<path class="track" d="' + arcPath(120, 120, R, a0, a1) + '"/><path class="seg ' + cls + '" d="' + arcPath(120, 120, R, a0, a1) + '" style="--len:' + len + ';--k:' + k + '"/>';
+    });
+    ring = '<svg viewBox="0 0 240 240">' + segsH + '</svg><div class="ringc"><div class="eyebrow">Recovery</div><div class="tier">' + T.name + '</div><div class="tiersub">' + (ev.state === 'preview' ? 'Early read · low confidence' : T.sub) + '</div></div>';
+  }
+  const chips = ev.core.map(sg => {
+    const cls = cal ? '' : sg.status === 'flag' ? 'flag' : sg.status === 'bad' ? 'bad' : sg.status === 'ok' ? 'ok' : '';
+    const v = sg.value == null ? '–' : sg.key === 'sleep' ? fmtDurS(sg.value) : sg.def.fmt(sg.value);
+    return '<span class="chip" data-open="' + sg.key + '"><i class="dot ' + cls + '"></i>' + sg.def.short + ' ' + v + '</span>';
+  }).join('');
+  const conf = ev.state === 'preview' ? '<div class="chip conf">Preview · low confidence · day ' + ev.nBase + ' of ' + RULES.minLive + '</div>' : ev.state === 'live' ? '<div class="chip conf">Live · baseline of ' + Math.min(ev.nBase, RULES.window) + ' days</div>' : '';
+  return '<div class="card hero tap ' + (cal ? 't-calib' : T.cls) + '" style="--i:1" data-open="verdict" role="button"><div class="ringwrap">' + ring + '</div><div class="reason">' + esc(ev.reason) + '</div><div class="chips">' + chips + '</div>' + conf + '</div>';
+}
+
+/* ---------- today ---------- */
+function viewToday() {
+  const m = S.model, ev = S.ev, p = S.plan, T = ev.tier ? TIERS[ev.tier] : null;
+  let h = header('greet', fmtDate(ev.day.date) + ' · ' + syncText()) + '<div class="stack">' + hero(ev);
+  h += '<div class="grid2"><div class="card sug" style="--i:2;--tr:' + (T ? TRGB[ev.tier] : '122,155,255') + '"><div class="ico">' + (T ? T.ico : '📡') + '</div><div><b>' + (T ? T.head : 'Collecting data') + '</b><p>' + (T ? T.body : 'Train as you feel. Advice starts after ' + RULES.minLive + ' days.') + '</p></div></div>';
+  const F = ev.focus ? FOCUS[ev.focus] : null;
+  h += '<div class="card sug" style="--i:3;--tr:155,123,255"><div class="ico">🧠</div><div><b>Focus: ' + (F ? F.name : '–') + '</b><p>' + (F ? F.body : 'Needs a night of sleep and a Body Battery reading.') + '</p></div></div></div>';
+  h += '<div class="grid2">' + tile('rhr', 4) + tile('sleep', 5) + tile('bb', 6) + tile('stress', 7) + '</div>';
+  // load
+  const w = ev.week, items = []; for (let k = 13; k >= 0; k--) { const dt = addDays(ev.day.date, -k); items.push({ label: String(parseInt(dt.slice(8), 10)), v: m.loadBy[dt] || 0, tip: fmtDay(dt), cur: dt === ev.day.date }); }
+  h += '<div class="card act tap" style="--i:8" data-tab="training" role="button"><div class="row"><div class="eyebrow">Training load · this week</div><span class="dim">Details ›</span></div><div class="row" style="margin-top:8px;align-items:baseline"><div class="big num">' + w.done + '</div><div class="muted">' + (w.target ? 'typical week ' + w.target : 'typical week unlocks after 2 full weeks') + '</div></div>' +
+    (w.target ? '<div class="bar"><i style="width:' + clamp(w.done / w.target * 100, 2, 100) + '%"></i></div>' : '') +
+    barChart({ items, h: 92, color: '#7a7cff', fmt: v => Math.round(v) + ' load' }) + '</div>';
+  // plan
+  h += '<div class="card act tap" style="--i:9" data-open="plan" role="button"><div class="eyebrow" style="margin-bottom:10px">Plan ahead</div>' +
+    '<div class="pl"><div class="ico">🌙</div><div><b>' + (p.bed != null ? 'Asleep by ' + fmtClock(p.bed) : 'Learning your sleep pattern') + '</b><div class="muted">' + (p.bed != null ? 'for ' + fmtDur(p.target) + ' · wake around ' + fmtClock(p.wake) : 'Needs about ' + RULES.minBase + ' nights of data') + '</div></div></div><div class="hr"></div>' +
+    '<div class="pl"><div class="ico">📈</div><div><b>' + (p.week.target ? Math.max(0, p.week.target - p.week.done) + ' load points left' : 'Weekly budget not ready') + '</b><div class="muted">' + (p.week.target ? 'before you pass a typical week' : 'Appears after 2 full weeks of training') + '</div></div></div></div>';
+  // last activity
+  const a = m.acts[0];
+  if (a) h += '<div class="card act tap" style="--i:10" data-tab="training" role="button"><div class="eyebrow" style="margin-bottom:10px">Latest session</div><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div></div>' +
+    '<div class="stats3"><div><b>' + fmtDur(a.dur) + '</b><span>Time</span></div><div><b>' + (a.avgHr ? Math.round(a.avgHr) : '–') + '</b><span>Avg HR</span></div><div><b>' + a.load + '</b><span>Load</span></div></div>' + zoneStrip(a.zones) + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return '<div class="chips" style="justify-content:flex-start;margin-top:12px"><span class="chip">RPE ' + rs.entry.rpe + '</span>' + (ft ? '<span class="chip">' + ft.text + '</span>' : '') + '</div>'; })() + '</div>';
+  h += '</div><div class="foot">Rules v' + RULES.version + ' are hypotheses, not medical advice. <button data-open="verdict">How it works</button></div>';
+  return h;
+}
+
+/* ---------- recovery ---------- */
+function viewRecovery() {
+  const ev = S.ev;
+  let h = header('Recovery', 'Your signals against your own normal') + '<div class="stack">';
+  SIG.forEach((d, i) => {
+    const sg = ev.sigs.find(x => x.key === d.key), b = sg.base, band = bandOf(sg);
+    const val = sg.value == null ? '–' : d.fmt(sg.value);
+    const cls = sg.status === 'flag' ? 'flag' : sg.status === 'bad' ? 'bad' : sg.status === 'ok' ? 'ok' : '';
+    const usual = band ? 'usual ' + d.fmt(b.med) + ' (' + d.fmt(Math.max(0, band[0])) + ' to ' + d.fmt(band[1]) + ')' : 'building baseline';
+    h += '<button class="card tap" style="--i:' + (i + 1) + '" data-open="' + d.key + '"><div class="sig"><div><div class="eyebrow"><i class="dot ' + cls + '" style="display:inline-block;margin-right:7px"></i>' + (d.key === 'stress' ? 'Stress · yesterday' : d.label) + '</div><div class="v num" style="margin-top:6px">' + val + '<small>' + d.unit + '</small></div><div class="dim" style="margin-top:2px">' + usual + '</div></div><div>' + spark(seriesFor(d.key, 21), { band, color: d.color }) + '</div></div></button>';
+  });
+  return h + '</div><div class="foot"><button data-open="verdict">How your verdict is calculated</button></div>';
+}
+
+/* ---------- sleep ---------- */
+function miniRing(frac, color, text, sub) {
+  const r = 46, C = 2 * Math.PI * r, f = clamp(frac, 0, 1);
+  return '<div style="position:relative;width:120px;height:120px;flex:0 0 120px"><svg viewBox="0 0 120 120" width="120" height="120"><circle cx="60" cy="60" r="' + r + '" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="10"/><circle cx="60" cy="60" r="' + r + '" fill="none" stroke="' + color + '" stroke-width="10" stroke-linecap="round" stroke-dasharray="' + (C * f).toFixed(1) + ' ' + C.toFixed(1) + '" transform="rotate(-90 60 60)" style="filter:drop-shadow(0 0 6px ' + color + ')"/></svg><div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center"><div><b class="num" style="font-size:19px">' + text + '</b><div class="dim">' + sub + '</div></div></div></div>';
+}
+const stageStrip = s => { const t = s.deep + s.rem + s.light + s.awake || 1; return '<div class="zones">' + ['deep', 'rem', 'light', 'awake'].map(k => s[k] > 0 ? '<i style="flex:' + (s[k] / t).toFixed(3) + ';background:' + STAGE[k] + '"></i>' : '').join('') + '</div>'; };
+function viewSleep() {
+  const m = S.model, nights = m.days.filter(d => d.sleep).slice(-14), d = m.days[S.i].sleep ? m.days[S.i] : nights[nights.length - 1];
+  let h = header('Sleep', d ? 'Night ending ' + fmtDate(d.date) : 'No sleep recorded yet') + '<div class="stack">';
+  if (!d) return h + '<div class="card empty">Wear the watch tonight and sleep data will appear here.</div></div>';
+  const s = d.sleep, tgt = S.plan.target || 8 * 3600;
+  h += '<div class="card" style="--i:1"><div class="row" style="gap:16px;align-items:center">' + miniRing(s.total / tgt, '#7a5cff', fmtDur(s.total), 'of ' + fmtDurS(tgt)) + '<div style="flex:1" class="kv">' +
+    '<span class="dim">Bedtime</span><b>' + fmtClock(s.bedMin) + '</b><span class="dim">Wake</span><b>' + fmtClock(s.wakeMin) + '</b><span class="dim">Deep</span><b>' + fmtDur(s.deep) + '</b><span class="dim">REM</span><b>' + fmtDur(s.rem) + '</b><span class="dim">Light</span><b>' + fmtDur(s.light) + '</b><span class="dim">Awake</span><b>' + fmtDur(s.awake) + '</b></div></div>' + '<div style="margin-top:14px">' + stageStrip(s) + '</div>' +
+    '<div class="legend"><span><i style="background:' + STAGE.deep + '"></i>Deep</span><span><i style="background:' + STAGE.rem + '"></i>REM</span><span><i style="background:' + STAGE.light + '"></i>Light</span><span><i style="background:' + STAGE.awake + '"></i>Awake</span></div></div>';
+  h += '<div class="card" style="--i:2"><h3>Last ' + nights.length + ' nights</h3>' + stageChart(nights.map(x => ({ label: String(parseInt(x.date.slice(8), 10)), deep: x.sleep.deep, rem: x.sleep.rem, light: x.sleep.light, awake: x.sleep.awake }))) + '</div>';
+  const bed = nights.map(x => x.sleep.bedRel).filter(isNum);
+  if (bed.length >= RULES.minBase) {
+    const mu = avg(bed), sd = Math.sqrt(avg(bed.map(x => (x - mu) * (x - mu)))), lab = sd < 30 ? 'Very consistent' : sd < 60 ? 'Moderately consistent' : 'Irregular';
+    h += '<div class="card" style="--i:3"><h3>Bedtime consistency</h3><div class="row" style="align-items:baseline"><div class="big num">±' + Math.round(sd) + '<span class="muted" style="font-size:16px"> min</span></div><div class="muted">' + lab + '</div></div><div class="muted" style="margin-top:8px">Typical bedtime ' + fmtClock(mu + 720) + '. A steady bedtime is one of the cheapest recovery levers you have.</div></div>';
+  }
+  const last7 = nights.slice(-7).map(x => x.sleep.total), a7 = avg(last7);
+  if (a7 != null) h += '<div class="card" style="--i:4"><h3>7 night average</h3><div class="row" style="align-items:baseline"><div class="big num">' + fmtDur(a7) + '</div><div class="muted">' + (a7 >= tgt ? 'at or above your target' : fmtDur(tgt - a7) + ' under your target') + '</div></div></div>';
+  return h + '</div>';
+}
+
+/* ---------- training ---------- */
+function viewTraining() {
+  const m = S.model, ev = S.ev, curWs = weekStart(ev.day.date), items = [];
+  for (let w = 7; w >= 0; w--) { const a = addDays(curWs, -7 * w), b = addDays(a, 6); let s = 0; for (const k in m.loadBy) if (k >= a && k <= b) s += m.loadBy[k]; items.push({ label: parseInt(a.slice(8), 10) + ' ' + MN[parseInt(a.slice(5, 7), 10) - 1], v: Math.round(s), tip: 'Week of ' + fmtDate(a), cur: w === 0 }); }
+  let h = header('Training', ev.week.done + ' load this week') + '<div class="stack">';
+  h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
+  h += rpeCard();
+  const vo = m.days.filter(d => isNum(d.vo2));
+  if (vo.length >= 2) h += '<div class="card" style="--i:2"><div class="row"><div><div class="eyebrow">VO₂ max</div><div class="big num" style="margin-top:6px">' + vo[vo.length - 1].vo2 + '</div></div><div style="width:150px">' + spark(vo.map(d => d.vo2), { color: '#34f5c5' }) + '</div></div></div>';
+  h += '<div class="card" style="--i:3"><h3>Recent sessions</h3>';
+  if (!m.acts.length) h += '<div class="muted">No sessions recorded yet.</div>';
+  m.acts.slice(0, 12).forEach((a, i) => {
+    h += (i ? '<div class="hr"></div>' : '') + '<div class="act"><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div style="flex:1"><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div><div class="num" style="text-align:right"><b>' + a.load + '</b><div class="dim">load</div></div></div>' +
+      '<div class="muted" style="margin-top:8px">' + fmtDur(a.dur) + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + (a.avgHr ? ' · avg ' + Math.round(a.avgHr) + ' bpm' : '') + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return ' · <b style="color:#fff">RPE ' + rs.entry.rpe + '</b>' + (ft ? ' <span class="delta ' + ft.cls + '" style="margin:0 0 0 4px">' + ft.text + '</span>' : ''); })() + '</div>' + zoneStrip(a.zones) + '</div>';
+  });
+  h += '<div class="legend">' + ['Z1', 'Z2', 'Z3', 'Z4', 'Z5'].map((z, i) => '<span><i style="background:' + ZC[i] + '"></i>' + z + '</span>').join('') + '</div></div>';
+  return h + '</div>';
+}
+
+/* ================= sheets ================= */
+function sheetSignal(key) {
+  const def = SIGK[key], ev = S.ev, sg = ev.sigs.find(x => x.key === key), m = S.model, band = bandOf(sg);
+  const days = m.days.slice(Math.max(0, S.i - 29), S.i + 1), get = def.base ? def.base : d => def.val(d, null);
+  const pts = days.map(d => { const v = get(d); return { label: fmtDay(d.date), v: isNum(v) ? v : null, flag: !!(band && isNum(v) && def.worse * (v - sg.base.med) / sg.scale >= RULES.zFlag) }; });
+  const vals = pts.map(p => p.v).filter(isNum), a7 = avg(days.slice(-7).map(get));
+  const best = vals.length ? (def.worse > 0 ? Math.min(...vals) : Math.max(...vals)) : null, worst = vals.length ? (def.worse > 0 ? Math.max(...vals) : Math.min(...vals)) : null;
+  const f = v => (v == null ? '–' : def.fmt(v)), cls = sg.status === 'flag' ? 'flag' : sg.status === 'bad' ? 'bad' : sg.status === 'ok' ? 'ok' : '';
+  let h = '<div class="stack"><div class="card" style="--i:0"><div class="row"><div><div class="eyebrow"><i class="dot ' + cls + '" style="display:inline-block;margin-right:7px"></i>' + (key === 'stress' ? 'Yesterday' : 'Latest') + '</div><div class="big num" style="margin-top:8px">' + f(sg.value) + '<span class="muted" style="font-size:16px"> ' + def.unit + '</span></div></div><div style="text-align:right">' + deltaPill(sg) + '<div class="dim" style="margin-top:6px">' + (band ? 'usual ' + f(sg.base.med) + ' (' + f(Math.max(0, band[0])) + ' to ' + f(band[1]) + ')' : 'baseline building') + '</div></div></div></div>';
+  h += '<div class="card" style="--i:1"><h3>Last ' + pts.length + ' days</h3>' + lineChart({ pts, band, med: band ? sg.base.med : null, fmt: f, ax: def.ax, color: def.color }) + '<div class="legend"><span><i style="background:rgba(52,245,197,.4)"></i>Your normal range</span><span><i style="background:#ffc24b"></i>Flagged day</span></div></div>';
+  h += '<div class="card" style="--i:2"><div class="stats3"><div><b>' + f(a7) + '</b><span>7d avg</span></div><div><b>' + f(sg.base.med) + '</b><span>Usual</span></div><div><b>' + f(worst) + '</b><span>Worst</span></div></div></div>';
+  if (key === 'sleep') {
+    const nights = days.filter(d => d.sleep).slice(-14);
+    h += '<div class="card" style="--i:3"><h3>Sleep stages</h3>' + stageChart(nights.map(x => ({ label: String(parseInt(x.date.slice(8), 10)), deep: x.sleep.deep, rem: x.sleep.rem, light: x.sleep.light, awake: x.sleep.awake }))) + '</div>';
+  }
+  if (key === 'bb') {
+    const withS = m.days.filter(d => d.bbSeries).slice(-1)[0];
+    if (withS) h += '<div class="card" style="--i:3"><h3>' + fmtDay(withS.date) + ' · intraday</h3>' + bbCurve(withS.bbSeries, def.color) + '</div>';
+    h += '<div class="card" style="--i:4"><h3>Recharge per day</h3>' + barChart({ items: days.slice(-14).map(d => ({ label: String(parseInt(d.date.slice(8), 10)), v: d.bbCharged, tip: fmtDay(d.date) })), h: 130, color: '#34f5c5', fmt: v => '+' + Math.round(v) }) + '</div>';
+  }
+  if (key === 'stress') h += '<div class="card" style="--i:3"><h3>Time in high stress</h3>' + barChart({ items: days.slice(-14).map(d => ({ label: String(parseInt(d.date.slice(8), 10)), v: d.stressHigh, tip: fmtDay(d.date) })), h: 130, color: '#ffc24b', fmt: v => Math.round(v) + '%' }) + '</div>';
+  h += '<div class="card" style="--i:5"><h3>Last 7 days</h3><table class="tbl">' + days.slice(-7).reverse().map(d => '<tr><td>' + fmtDate(d.date) + '</td><td>' + f(get(d)) + ' ' + def.unit + '</td></tr>').join('') + '</table></div>';
+  h += '<div class="card why" style="--i:6"><h3>How this feeds your verdict</h3>' + def.why + '<br><br>' + (def.support ? 'It is supporting evidence only.' : 'It flags when it is about one robust standard deviation worse than your own 28 day median, and never on a difference smaller than ' + (key === 'sleep' ? '30 minutes' : def.floor + (key === 'rhr' ? ' bpm' : ' points')) + '.') + '</div></div>';
+  return { title: key === 'stress' ? 'Stress' : def.label, html: h };
+}
+function sheetVerdict() {
+  const ev = S.ev;
+  const rows = ev.sigs.map(sg => { const b = bandOf(sg), cls = sg.status === 'flag' ? 'flag' : sg.status === 'bad' ? 'bad' : sg.status === 'ok' ? 'ok' : ''; return '<tr><td><i class="dot ' + cls + '" style="display:inline-block;margin-right:8px"></i>' + sg.def.label + '</td><td>' + (sg.value == null ? '–' : sg.def.fmt(sg.value)) + ' <span class="dim">/ ' + (b ? sg.def.fmt(sg.base.med) : '?') + '</span></td></tr>'; }).join('');
+  const T = ev.tier ? TIERS[ev.tier] : null;
+  return { title: 'How your verdict works', html: '<div class="stack"><div class="card"><h3>Today vs your usual</h3><table class="tbl">' + rows + '</table><div class="dim" style="margin-top:8px">Value / usual (28 day median). Stress is yesterday\'s average.</div></div>' +
+    '<div class="card why"><h3>The rule</h3>Each core signal (resting HR, sleep, Body Battery, stress) is compared with <b>your own</b> last ' + RULES.window + ' days. A signal flags when it is about one robust standard deviation worse than your median.<br><br><b>0 flags: Push.</b> 1 flag: <b>Steady.</b> 2 flags: <b>Ease off.</b> 3 or more flags, or resting HR and breathing both up with another flag: <b>Recover.</b><br><br>Under 5h 30m of sleep always flags. A week of training load far above your typical week turns a Push into Steady.<br><br>Verdicts are hidden for the first ' + RULES.minPreview + ' days, shown as a low-confidence preview until day ' + RULES.minLive + ', then live.</div>' +
+    '<div class="card why"><h3>Honest limits</h3>These thresholds are sensible hypotheses, not validated science. Your watch has no overnight HRV, so the verdict leans on resting HR, sleep, Body Battery and stress. Treat it as a prompt to listen to your body, not an order. Not medical advice.' + '</div>' + (function () { const m = S.model, sc = scorecard(m), need = 20; if (S.source !== 'demo' && !LK_ON) return ''; if (sc.n < need) return '<div class="card why"><h3>Does the verdict match how it felt?</h3>Once ' + need + ' sessions with a live verdict and an RPE are logged, this compares how sessions felt on Push days versus Ease off and Recover days. Collecting: <b>' + sc.n + '</b> of ' + need + '. This is how we will tune the rules with evidence instead of guesses.</div>'; const names = { push: 'Push', normal: 'Steady', ease: 'Ease off', recover: 'Recover' }; const rows = ['push', 'normal', 'ease', 'recover'].filter(k => sc.groups[k]).map(k => '<tr><td>' + names[k] + ' <span class="dim">(' + sc.groups[k].length + ')</span></td><td>' + (avg(sc.groups[k]) >= 0 ? '+' : '−') + Math.abs(avg(sc.groups[k])).toFixed(1) + '</td></tr>').join(''); return '<div class="card"><h3>Does the verdict match how it felt?</h3><table class="tbl">' + rows + '</table><div class="dim" style="margin-top:8px">Average RPE versus what your heart rate predicted. Positive means harder than expected. If the verdict works, Push days sit lowest and Recover days highest. Small samples mislead, so read this as a hint.</div></div>'; })() + '</div>' };
+}
+function sheetPlan() {
+  const p = S.plan;
+  return { title: 'Plan ahead', html: '<div class="stack"><div class="card why"><h3>Bedtime target</h3>Target sleep is the larger of 7 hours and your usual sleep duration (' + (p.target ? fmtDur(p.target) : 'not enough data yet') + '). Your usual wake time (' + (p.wake != null ? fmtClock(p.wake) : '–') + ') minus that target, plus 20 minutes allowed for time awake in bed, gives <b>' + (p.bed != null ? fmtClock(p.bed) : '–') + '</b>.</div><div class="card why"><h3>Weekly load budget</h3>Your typical week is the median of your last full weeks of training load (' + (p.week.target || 'not enough weeks yet') + '). This week so far: <b>' + p.week.done + '</b>. Going well past a typical week is when overload risk rises, so the budget shows what is left before you get there.</div></div>' };
+}
+function lockinCard() {
+  const L = S.model && S.model.lockin; let body;
+  if (!L || L.state === 'off') body = S.source === 'demo' ? 'Not used in demo.' : (LK_ON ? 'Not loaded yet.' : 'Not configured. Add LOCKIN_KEY in config.js.');
+  else if (L.state === 'err') body = '<b style="color:var(--warn)">Not connected.</b> ' + esc(L.msg || '');
+  else body = '<div class="kv"><span class="dim">Table</span><b>' + esc(L.table) + '</b><span class="dim">Your rows</span><b>' + L.entries.length + '</b><span class="dim">With RPE</span><b>' + L.entries.filter(e => isNum(e.rpe)).length + '</b><span class="dim">Matched to watch</span><b>' + S.model.rpe.sessions.length + '</b>' + (L.cols && L.cols.person ? '<span class="dim">Columns</span><b>' + [L.cols.person, L.cols.date, L.cols.cat, L.cols.rpe].filter(Boolean).map(esc).join(', ') + '</b>' : '') + '</div>';
+  return '<div class="card why"><h3>Lock-in Tracker</h3>' + body + '</div>';
+}
+function sheetSettings() {
+  const demo = S.source === 'demo';
+  const seg = ['push', 'normal', 'ease', 'recover', 'calib'].map(k => '<button data-act="demotier" data-v="' + k + '" class="' + (S.demo === k ? 'on' : '') + '">' + ({ push: 'Push', normal: 'Steady', ease: 'Ease', recover: 'Recover', calib: 'New' }[k]) + '</button>').join('');
+  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + lockinCard() +
+    (demo ? '<div class="card"><h3>Preview a state</h3><div class="seggrp">' + seg + '</div></div>' : '') +
+    '<button class="btn" data-act="refresh">Refresh now</button>' + (demo ? '' : '<button class="btn ghost" data-act="clearcache">Clear saved copy</button>') + '<button class="btn ghost" data-act="signout">' + (demo ? 'Exit demo' : 'Sign out') + '</button>' +
+    '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
+}
+function openSheet(key) {
+  if (!S.ev && key !== 'settings') return;
+  const o = key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : SIGK[key] ? sheetSignal(key) : null;
+  if (!o) return;
+  const sh = $('#sheet'); $('h2', sh).textContent = o.title; const body = $('.sbody', sh); body.innerHTML = o.html; body.scrollTop = 0; post(body);
+  S.sheet = key; sh.classList.add('open'); history.pushState({ sheet: key }, '');
+}
+function closeSheet(fromPop) {
+  const sh = $('#sheet'); if (!sh || !S.sheet) return; sh.classList.remove('open'); S.sheet = null;
+  if (!fromPop && history.state && history.state.sheet) history.back();
+}
+
+/* ================= login, refresh, events ================= */
+function renderLogin(msg) {
+  S.mode = 'login';
+  root.innerHTML = '<div class="scroll"><div class="login"><img class="logo" src="icon-192.png" alt=""><h1>Pulse</h1><p>Your recovery, on your terms.</p>' +
+    (LIVE_OK ? '<input class="field" id="em" type="email" autocomplete="username" placeholder="Email" inputmode="email" autocapitalize="off"><input class="field" id="pw" type="password" autocomplete="current-password" placeholder="Password"><div class="err" id="err">' + esc(msg || '') + '</div><button class="btn" data-act="login">Sign in</button>'
+      : '<div class="banner">Add your Supabase URL and publishable key to config.js to connect your data.</div>') +
+    '<button class="lnk" data-act="demo">Preview with demo data</button></div></div>';
+}
+function startDemo(tier) { S.demo = tier || 'ease'; setModel(demoModel(S.demo), 'demo'); }
+async function refresh() {
+  if (S.source === 'demo') { setModel(demoModel(S.demo), 'demo'); if (S.sheet) openSheet(S.sheet); toast('Demo refreshed'); return; }
+  if (S.loading) return; S.loading = true; S.err = ''; if (S.model) renderView();
+  try { const m = await loadLive(); store.set('model', m); setModel(m, 'live'); toast('Up to date'); }
+  catch (e) { S.err = e.message; if (/signed out|expired/i.test(e.message)) { S.loading = false; auth.out(); renderLogin('Please sign in again'); return; } }
+  S.loading = false; if (S.model) renderView(); else { S.model = { days: [], acts: [], loadBy: {}, built: Date.now() }; mountApp(); }
+}
+async function doLogin() {
+  const em = $('#em').value.trim(), pw = $('#pw').value, err = $('#err'), btn = $('[data-act=login]');
+  if (!em || !pw) { err.textContent = 'Enter email and password'; return; }
+  btn.textContent = 'Signing in…'; err.textContent = '';
+  try { await auth.login(em, pw); } catch (e) { err.textContent = e.message; btn.textContent = 'Sign in'; return; }
+  S.demo = null; mountApp(); refresh();
+}
+function act(a, t) {
+  if (a === 'login') doLogin();
+  else if (a === 'demo') startDemo('ease');
+  else if (a === 'refresh') refresh();
+  else if (a === 'close') closeSheet();
+  else if (a === 'demotier') { S.demo = t.dataset.v; setModel(demoModel(S.demo), 'demo'); openSheet('settings'); }
+  else if (a === 'clearcache') { store.del('model'); toast('Saved copy cleared'); }
+  else if (a === 'signout') { closeSheet(); auth.out(); S.model = null; S.demo = null; S.source = ''; renderLogin(); }
+}
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-open],[data-tab],[data-act]'); if (!t) return;
+  if (t.dataset.act) act(t.dataset.act, t); else if (t.dataset.open) openSheet(t.dataset.open); else if (t.dataset.tab) { if (S.sheet) closeSheet(); setTab(t.dataset.tab); }
+});
+document.addEventListener('keydown', e => { if (e.key === 'Enter' && S.mode === 'login' && e.target.id === 'pw') doLogin(); });
+window.addEventListener('popstate', () => { if (S.sheet) closeSheet(true); });
+function bindGestures() {
+  const sc = $('#scroll'), ptr = $('.ptr'); let y0 = 0, pull = 0;
+  sc.addEventListener('touchstart', e => { y0 = sc.scrollTop <= 0 ? e.touches[0].clientY : 0; pull = 0; }, { passive: true });
+  sc.addEventListener('touchmove', e => { if (!y0) return; pull = e.touches[0].clientY - y0; if (pull > 10) { ptr.style.opacity = clamp(pull / 90, 0, 1); ptr.textContent = pull > 80 ? 'Release to refresh' : 'Pull to refresh'; } }, { passive: true });
+  sc.addEventListener('touchend', () => { ptr.style.opacity = 0; if (y0 && pull > 80) refresh(); y0 = 0; pull = 0; });
+  const panel = $('#sheet .panel'); let sy = 0, dy = 0, drag = false;
+  const head = [$('.grab', panel), $('.shead', panel)];
+  head.forEach(h => {
+    h.addEventListener('touchstart', e => { sy = e.touches[0].clientY; dy = 0; drag = true; panel.style.transition = 'none'; }, { passive: true });
+    h.addEventListener('touchmove', e => { if (!drag) return; dy = Math.max(0, e.touches[0].clientY - sy); panel.style.transform = 'translateY(' + dy + 'px)'; }, { passive: true });
+    h.addEventListener('touchend', () => { drag = false; panel.style.transition = ''; panel.style.transform = ''; if (dy > 110) closeSheet(); });
+  });
+}
+
+/* ================= boot ================= */
+function boot() {
+  const q = new URLSearchParams(location.search);
+  if (q.has('demo')) { startDemo(q.get('demo') || 'ease'); return; }
+  if (!LIVE_OK || !auth.s) { renderLogin(); return; }
+  const cached = store.get('model');
+  if (cached && cached.days) setModel(cached, 'cache'); else { S.model = null; mountApp(); }
+  refresh();
+}
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('sw.js').catch(() => {});
+boot();
+})();
