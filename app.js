@@ -642,11 +642,11 @@ function prescribe(ev, m) {
   r.why = why; r.zs = zs; r.tier = tier; return r;
 }
 function zoneMini(z) {
-  return '<div class="zgrid">' + z.map((v, i) => '<div' + (i === 4 && v > 0 ? ' class="z5"' : '') + '><b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b><span class="num">' + fmtZ(v) + '</span></div>').join('') + '</div>';
+  return '<div class="zgrid">' + z.map((v, i) => '<div' + (i === 4 && v > 0 ? ' class="z5"' : '') + '><b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b> <span class="num">' + fmtZ(v) + '</span></div>').join('') + '</div>';
 }
 function zoneRows(z) {
   const t = sumZ(z) || 1, mx = Math.max(...z, 1);
-  return '<div class="zrows">' + [4, 3, 2, 1, 0].map(i => '<div class="zr"><b class="zl" style="background:' + ZC[i] + '22;color:' + ZC[i] + '">Z' + (i + 1) + '</b><div class="zn">' + ZNAME[i] + '<small>' + ZPCT[i] + ' max HR</small></div><div class="zb"><i style="width:' + (z[i] / mx * 100).toFixed(1) + '%;background:' + ZC[i] + ';box-shadow:0 0 10px ' + ZC[i] + '88"></i></div><div class="zv num"><b>' + fmtZ(z[i]) + '</b><small>' + Math.round(z[i] / t * 100) + '%</small></div></div>').join('') + '</div>';
+  return '<div class="zrows">' + [4, 3, 2, 1, 0].map(i => '<div class="zr"><b class="zl" style="background:' + ZC[i] + '22;color:' + ZC[i] + '">Z' + (i + 1) + '</b><div class="zn">' + ZNAME[i] + ' <i class="zp">' + ZPCT[i] + ' max HR</i></div><div class="zb"><i style="width:' + (z[i] / mx * 100).toFixed(1) + '%;background:' + ZC[i] + ';box-shadow:0 0 10px ' + ZC[i] + '88"></i></div><div class="zv num"><b>' + fmtZ(z[i]) + '</b> <i>' + Math.round(z[i] / t * 100) + '%</i></div></div>').join('') + '</div>';
 }
 function zoneChart(weeks) {
   const w = 340, h = 180, L = 4, R = 4, T = 10, B = 22, n = weeks.length, cid = ++UID;
