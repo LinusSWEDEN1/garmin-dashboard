@@ -107,7 +107,7 @@ async function loadLive() {
 }
 
 /* ================= Lock-in Tracker (read-only, your own rows only) ================= */
-const LK = { url: (CFG.LOCKIN_URL || '').replace(/\/+$/, ''), key: CFG.LOCKIN_KEY || '', name: (CFG.LOCKIN_NAME || '').trim(), table: CFG.LOCKIN_TABLE || '', idx: (CFG.LOCKIN_PERSON_INDEX === 0 || CFG.LOCKIN_PERSON_INDEX) && String(CFG.LOCKIN_PERSON_INDEX).trim() !== '' ? Number(CFG.LOCKIN_PERSON_INDEX) : null };
+const LK = { url: (CFG.LOCKIN_URL || '').replace(/\/+$/, ''), key: CFG.LOCKIN_KEY || '', name: (CFG.LOCKIN_NAME || '').trim(), table: CFG.LOCKIN_TABLE || '', monthBase: (CFG.LOCKIN_MONTH_BASE === 0 || CFG.LOCKIN_MONTH_BASE === 1 || CFG.LOCKIN_MONTH_BASE === '0' || CFG.LOCKIN_MONTH_BASE === '1') ? Number(CFG.LOCKIN_MONTH_BASE) : null, idx: (CFG.LOCKIN_PERSON_INDEX === 0 || CFG.LOCKIN_PERSON_INDEX) && String(CFG.LOCKIN_PERSON_INDEX).trim() !== '' ? Number(CFG.LOCKIN_PERSON_INDEX) : null };
 const LK_ON = !!(LK.url && LK.key && (LK.name || LK.idx != null));
 const LK_COLS = {
   person: ['name', 'user', 'user_name', 'username', 'who', 'person', 'player', 'member', 'athlete', 'participant', 'person_name', 'person_index', 'person_idx', 'person_id', 'user_id', 'member_id'],
@@ -125,10 +125,23 @@ async function lk(path) {
   return r.json();
 }
 const lkPick = (row, list) => { const keys = Object.keys(row); for (const c of list) { const k = keys.find(x => x.toLowerCase() === c); if (k) return k; } return null; };
-function lkDate(v) {
+const daysIn = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m is 1-based
+function detectMonthBase(vals) {
+  let bad1 = 0, bad0 = 0;
+  vals.forEach(v => {
+    const x = typeof v === 'string' && v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/); if (!x) return;
+    const y = +x[1], m = +x[2], d = +x[3];
+    if (m < 1 || m > 12 || d > daysIn(y, m)) bad1++;
+    if (m > 11 || d > daysIn(y, m + 1)) bad0++;
+  });
+  return bad1 > 0 && bad0 === 0 ? 0 : 1;
+}
+function lkDate(v, base) {
   if (v == null || v === '') return null;
   const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   if (typeof v === 'string') {
+    const x = v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (x) { const mo = +x[2] + (base === 0 ? 1 : 0), y = +x[1] + (mo > 12 ? 1 : 0), mm = mo > 12 ? mo - 12 : mo; return y + '-' + pad(mm) + '-' + pad(+x[3]); }
     const m1 = v.match(/(\d{4})-(\d{2})-(\d{2})/); if (m1 && !/T\d/.test(v)) return m1[1] + '-' + m1[2] + '-' + m1[3];
     if (/^\d{8}$/.test(v)) return v.slice(0, 4) + '-' + v.slice(4, 6) + '-' + v.slice(6, 8);
     if (/^\d+(\.\d+)?$/.test(v)) v = Number(v);
@@ -168,13 +181,14 @@ async function loadLockin() {
     }
     filter = encodeURIComponent(col.person) + '=eq.' + encodeURIComponent(LK.idx);
   } else filter = encodeURIComponent(col.person) + '=ilike.' + encodeURIComponent(LK.name);
-  const rows = await lk(found.t + '?select=*&' + filter + '&order=' + encodeURIComponent(col.date) + '.desc&limit=500');
+  const rows = await lk(found.t + '?select=*&' + filter + '&limit=1000');
   const since = addDays(todayISO(), -120);
-  const entries = rows.map(r => ({ date: lkDate(r[col.date]), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
+  const base = LK.monthBase != null ? LK.monthBase : detectMonthBase(rows.map(r => r[col.date]));
+  const entries = rows.map(r => ({ date: lkDate(r[col.date], base), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
     .filter(e => e.date && e.date >= since);
   if (!rows.length) return { state: 'err', table: found.t, cols: col, msg: 'No rows found for ' + (indexMode ? col.person + ' = ' + LK.idx : '"' + LK.name + '" in column "' + col.person + '"') + '.' };
   if (!entries.length) return { state: 'err', table: found.t, cols: col, msg: 'Found ' + rows.length + ' rows but could not read dates from "' + col.date + '". Example format: ' + String(rows[0][col.date]).slice(0, 24) + '.' };
-  return { state: 'ok', table: found.t, cols: col, entries };
+  return { state: 'ok', table: found.t, cols: col, entries, monthBase: base, monthAuto: LK.monthBase == null };
 }
 
 /* ---------- RPE: match to Garmin sessions, regression, scorecard ---------- */
@@ -209,6 +223,8 @@ function enrich(m) {
     if (c.length === 1) add(e, c[0], true); else m.rpe.unmatched++;
   });
   m.rpe.sessions.sort((x, y) => (x.act.start < y.act.start ? -1 : 1));
+  const ed = L.entries.map(e => e.date).filter(Boolean).sort(), ad = m.acts.map(a => a.date).sort(), aset = new Set(ad);
+  m.rpe.diag = { eMin: ed[0] || null, eMax: ed[ed.length - 1] || null, aMin: ad[0] || null, aMax: ad[ad.length - 1] || null, nAct: m.acts.length, sinceWatch: ad.length ? ed.filter(d => d >= ad[0]).length : 0, both: Array.from(new Set(ed)).filter(d => aset.has(d)).length };
   const pts = m.rpe.sessions.filter(s => isNum(s.lpm)).map(s => ({ x: s.lpm, y: s.entry.rpe }));
   if (pts.length >= 8) m.rpe.reg = linreg(pts);
 }
@@ -457,8 +473,8 @@ function demoModel(tier) {
     if (k % 7 === 0) rows.push({ day: date, endpoint: 'vo2-max', seq: 0, payload: { generic: { calendarDate: date, vo2MaxValue: +(45 + (N - k) * 0.03).toFixed(1) } } });
     if (k > 0 && k % 2 === 0 && !(calib && k > 4)) {
       const types = ['running', 'strength_training', 'cycling', 'running', 'walking'], ty = types[(k / 2) % types.length | 0];
-      const dur = Math.round(2400 + rnd() * 2400), mix = ty === 'strength_training' ? [.25, .4, .25, .08, .02] : ty === 'walking' ? [.6, .35, .05, 0, 0] : [.1, .42, .3, .14, .04];
-      const p = { activityId: 9000 + k, activityName: { running: 'Easy run', strength_training: 'Strength', cycling: 'Ride', walking: 'Walk' }[ty], activityType: { typeKey: ty }, startTimeLocal: date + ' 17:' + pad(10 + (k % 40)) + ':00', duration: dur, distance: ty === 'strength_training' ? 0 : dur * 3.1, averageHR: Math.round(128 + g() * 6), maxHR: Math.round(168 + g() * 5), calories: Math.round(dur / 60 * 9), elevationGain: Math.round(40 + rnd() * 120) };
+      const ivl = ty === 'running' && k % 6 === 0, dur = Math.round(2400 + rnd() * 2400), mix = ivl ? [.1, .22, .12, .3, .26] : ty === 'strength_training' ? [.25, .4, .25, .08, .02] : ty === 'walking' ? [.6, .35, .05, 0, 0] : [.1, .42, .3, .14, .04];
+      const p = { activityId: 9000 + k, activityName: ivl ? 'Intervals' : { running: 'Easy run', strength_training: 'Strength', cycling: 'Ride', walking: 'Walk' }[ty], activityType: { typeKey: ty }, startTimeLocal: date + ' 17:' + pad(10 + (k % 40)) + ':00', duration: dur, distance: ty === 'strength_training' ? 0 : dur * 3.1, averageHR: Math.round(128 + g() * 6), maxHR: Math.round(168 + g() * 5), calories: Math.round(dur / 60 * 9), elevationGain: Math.round(40 + rnd() * 120) };
       mix.forEach((f, i) => { p['hrTimeInZone_' + (i + 1)] = Math.round(dur * f); });
       acts.push(p);
       const lpm = mix.reduce((a, f, i) => a + f * (i + 1), 0);
@@ -571,6 +587,117 @@ function bbCurve(series, color) {
 }
 const ZC = ['#4aa8ff', '#34f5c5', '#ffd24b', '#ff8a3d', '#ff4f6d'];
 const zoneStrip = z => { const t = z.reduce((a, b) => a + b, 0) || 1; return '<div class="zones">' + z.map((v, i) => v > 0 ? '<i style="flex:' + (v / t).toFixed(3) + ';background:' + ZC[i] + '"></i>' : '').join('') + '</div>'; };
+
+/* ---------- heart rate zones: the core intensity insights ---------- */
+const ZNAME = ['Warm-up', 'Easy', 'Aerobic', 'Threshold', 'Maximum'];
+const ZPCT = ['50–60%', '60–70%', '70–80%', '80–90%', '90–100%'];
+const fmtZ = v => !v ? '0' : v < 60 ? Math.round(v) + 's' : (v < 600 ? String(Math.round(v / 6) / 10).replace(/\.0$/, '') : String(Math.round(v / 60))) + ' min';
+const sumZ = a => a.reduce((t, x) => t + x, 0);
+const medOf = arr => { const v = arr.filter(isNum).sort((x, y) => x - y); return v.length ? quant(v, 0.5) : null; };
+const dayDiff = (a, b) => Math.round((Date.parse(a + 'T00:00:00Z') - Date.parse(b + 'T00:00:00Z')) / 86400000);
+const isStrength = a => CATMAP.gym.includes(a.type);
+const hiSec = z => z[3] + z[4];
+const isHard = a => !isStrength(a) && (hiSec(a.zones) >= 480 || a.zones[4] >= 180);
+function zsum(list) { const z = [0, 0, 0, 0, 0]; list.forEach(a => a.zones.forEach((v, i) => { z[i] += v; })); return z; }
+function zoneStats(m, end) {
+  const ws = weekStart(end), endu = m.acts.filter(a => !isStrength(a)), rng = (f, t) => endu.filter(a => a.date >= f && a.date <= t);
+  const weeks = []; for (let w = 7; w >= 0; w--) { const a = addDays(ws, -7 * w), l = rng(a, addDays(a, 6)); weeks.push({ ws: a, z: zsum(l), n: l.length }); }
+  const prev = weeks.slice(0, 7).slice(-4).filter(x => x.n > 0);
+  const hards = endu.filter(a => isHard(a) && a.date <= end).sort((x, y) => (x.date < y.date ? 1 : -1));
+  const last28 = rng(addDays(end, -27), end);
+  return {
+    week: zsum(rng(ws, end)), d28: zsum(last28), weeks, nEndu28: last28.length,
+    typicalHi: prev.length >= 2 ? medOf(prev.map(x => hiSec(x.z))) : null,
+    daysSinceHard: hards.length ? dayDiff(end, hards[0].date) : null,
+    medHard: medOf(hards.filter(a => a.date >= addDays(end, -27)).map(a => hiSec(a.zones))),
+    strengthWeek: m.acts.filter(a => isStrength(a) && a.date >= ws && a.date <= end).reduce((t, a) => t + (a.dur || 0), 0),
+  };
+}
+function zoneInsights(zs) {
+  const z = zs.d28, t = sumZ(z), out = [], pc = v => Math.round(v * 100) + '%';
+  if (t < 90 * 60) return [{ ico: '📡', text: 'Collecting endurance sessions. The intensity mix needs about 90 minutes of heart rate data over 4 weeks (you have ' + Math.round(t / 60) + ').' }];
+  const low = (z[0] + z[1]) / t, mid = z[2] / t, high = (z[3] + z[4]) / t;
+  out.push({ ico: '📊', text: 'Last 4 weeks of endurance: ' + pc(low) + ' easy (Z1–2), ' + pc(mid) + ' in Z3, ' + pc(high) + ' hard (Z4–5). Zone 5 alone: ' + fmtZ(z[4]) + '.' });
+  if (mid > 0.3) out.push({ ico: '⚠️', text: pc(mid) + ' of your time sits in Z3. That is hard enough to tire you and too easy to drive the biggest gains. Make easy sessions truly easy and hard ones truly hard.' });
+  else if (low < 0.65) out.push({ ico: '⚠️', text: 'Only ' + pc(low) + ' of your endurance time is easy. A common guideline is roughly 75 to 80% in Z1–2, which lets you absorb the hard work.' });
+  if (high < 0.08) out.push({ ico: '🎯', text: 'Only ' + fmtZ(z[3] + z[4]) + ' in Z4–5 over 4 weeks. When recovery is green, one interval session a week adds the missing stimulus.' });
+  else if (high > 0.25) out.push({ ico: '🔥', text: pc(high) + ' of your time is hard. Above about 20% recovery usually suffers, so watch your verdict closely.' });
+  if (out.length === 1) out.push({ ico: '✅', text: 'This is a well-balanced mix. Keep easy days easy.' });
+  return out;
+}
+function prescribe(ev, m) {
+  const zs = zoneStats(m, ev.day.date), tier = ev.tier, typical = zs.typicalHi, wkHi = hiSec(zs.week), dsh = zs.daysSinceHard;
+  const why = [tier ? 'Recovery verdict: ' + TIERS[tier].name.toLowerCase() : 'Recovery verdict still calibrating'];
+  if (dsh != null) why.push(dsh === 0 ? 'Hard session today' : dsh === 1 ? 'Hard session yesterday' : 'Last hard session ' + dsh + ' days ago');
+  why.push('Z4–5 this week: ' + fmtZ(wkHi) + (typical != null ? ' (typical ' + fmtZ(typical) + ')' : ''));
+  if (zs.week[4] > 0) why.push('Z5 this week: ' + fmtZ(zs.week[4]));
+  const target = clamp(Math.round((zs.medHard != null ? zs.medHard : 720) / 60), 8, 24), n = clamp(Math.round(target / 4), 2, 6);
+  const lift = 'Lifting instead? Heart rate understates strength work, so cap it at RPE 7 today.';
+  let r;
+  if (tier === 'recover') r = { ico: '🛌', head: 'Rest day', short: 'Nothing above Zone 1 today.', lines: ['Rest, or a walk and mobility with heart rate in Z1.', 'Be asleep by your planned bedtime.'] };
+  else if (tier === 'ease') r = { ico: '🌿', head: 'Easy aerobic', short: 'Stay in Z1–Z2 for 30–45 min.', lines: ['Keep the whole session in Z1 to Z2. If your watch reaches Z3, slow down.', 'Target 30 to 45 minutes.', 'Skip intervals and heavy lifting today.'] };
+  else if (tier === 'push' && (dsh == null || dsh >= 2) && !(typical != null && wkHi >= typical * 1.1)) r = { ico: '🔥', head: 'Intensity session', short: n + '×4 min in Z4–5 (' + n * 4 + ' min).', lines: ['10 to 15 min warm-up in Z1 to Z2.', n + ' intervals of 4 min in Z4 to Z5, with 3 min easy between. That is about ' + n * 4 + ' min at Z4–5.', 'Cool down 10 min in Z1 to Z2.', 'Stop early if you cannot hold Z4 in the last interval.', lift] };
+  else if (tier === 'push') r = { ico: '🎯', head: 'Aerobic quality', short: dsh != null && dsh <= 1 ? 'Hard work is recent. Keep Z4–5 under 5 min.' : 'Z4–5 already at ' + fmtZ(wkHi) + '. Hold intensity.', lines: ['45 to 75 min mostly in Z2, up to 10 min in Z3.', 'Keep Z4–5 under 5 minutes.', lift] };
+  else r = { ico: tier ? '🎯' : '📡', head: tier ? 'Aerobic session' : 'Train by feel', short: '45–75 min mostly in Z2.', lines: ['Mostly Z2. Up to 10 min in Z3 is fine.', 'Keep Z4–5 under 3 minutes today.', lift].concat(tier ? [] : ['Your recovery verdict switches on after ' + RULES.minLive + ' days of data.']) };
+  r.why = why; r.zs = zs; r.tier = tier; return r;
+}
+function zoneMini(z) {
+  return '<div class="zgrid">' + z.map((v, i) => '<div' + (i === 4 && v > 0 ? ' class="z5"' : '') + '><b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b><span class="num">' + fmtZ(v) + '</span></div>').join('') + '</div>';
+}
+function zoneRows(z) {
+  const t = sumZ(z) || 1, mx = Math.max(...z, 1);
+  return '<div class="zrows">' + [4, 3, 2, 1, 0].map(i => '<div class="zr"><b class="zl" style="background:' + ZC[i] + '22;color:' + ZC[i] + '">Z' + (i + 1) + '</b><div class="zn">' + ZNAME[i] + '<small>' + ZPCT[i] + ' max HR</small></div><div class="zb"><i style="width:' + (z[i] / mx * 100).toFixed(1) + '%;background:' + ZC[i] + ';box-shadow:0 0 10px ' + ZC[i] + '88"></i></div><div class="zv num"><b>' + fmtZ(z[i]) + '</b><small>' + Math.round(z[i] / t * 100) + '%</small></div></div>').join('') + '</div>';
+}
+function zoneChart(weeks) {
+  const w = 340, h = 180, L = 4, R = 4, T = 10, B = 22, n = weeks.length, cid = ++UID;
+  const hi = Math.max(...weeks.map(x => sumZ(x.z)), 60) * 1.05, bw = (w - L - R) / n, Y = v => T + (h - T - B) * (1 - v / hi);
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '"><line x1="' + L + '" x2="' + (w - R) + '" y1="' + (h - B) + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.1)"/>';
+  weeks.forEach((x, i) => {
+    const bx = L + i * bw + bw * 0.16, ww = bw * 0.68; let acc = 0;
+    x.z.forEach((v, k) => { if (v > 0) { const y1 = Y(acc + v), y0 = Y(acc); s += '<rect x="' + bx.toFixed(1) + '" y="' + y1.toFixed(1) + '" width="' + ww.toFixed(1) + '" height="' + Math.max(1, y0 - y1 - 0.8).toFixed(1) + '" rx="2.5" fill="' + ZC[k] + '"/>'; acc += v; } });
+    s += '<text class="ax" x="' + (bx + ww / 2).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="middle">' + parseInt(x.ws.slice(8), 10) + ' ' + MN[parseInt(x.ws.slice(5, 7), 10) - 1] + '</text>';
+  });
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.4)" style="display:none"/>';
+  CH[cid] = { w, items: weeks.map((x, i) => ({ x: L + i * bw + bw / 2, text: 'Week of ' + fmtDate(x.ws) + ' · Z5 ' + fmtZ(x.z[4]) + ', Z4 ' + fmtZ(x.z[3]) + ', total ' + fmtZ(sumZ(x.z)) })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div><div class="legend">' + ZC.map((c, i) => '<span><i style="background:' + c + '"></i>Z' + (i + 1) + '</span>').join('') + '</div>';
+}
+function intensityCard(i) {
+  const m = S.model, ev = S.ev, zs = zoneStats(m, ev.day.date), z = zs.week, hi = hiSec(z);
+  const ins = zoneInsights(zs)[0];
+  return '<div class="card act tap" style="--i:' + i + '" data-open="zones" role="button"><div class="row"><div class="eyebrow">Time in zones · this week</div><span class="dim">Details ›</span></div>' +
+    '<div class="row" style="margin:8px 0 12px;align-items:baseline"><div><span class="big num">' + (z[4] ? fmtZ(z[4]).replace(' min', '') : '0') + '</span><span class="muted"> ' + (z[4] && z[4] >= 60 ? 'min' : '') + ' in Z5</span></div><div class="muted">Z4–5 ' + fmtZ(hi) + (zs.typicalHi != null ? ' · typical ' + fmtZ(zs.typicalHi) : '') + '</div></div>' +
+    zoneRows(z) + '<div class="muted" style="margin-top:10px">' + esc(ins.text) + '</div></div>';
+}
+function zonesFull() {
+  const m = S.model, zs = zoneStats(m, S.ev.day.date), ins = zoneInsights(zs), t = sumZ(zs.d28);
+  let h = '<div class="card" style="--i:1"><h3>Last 4 weeks · endurance</h3>' + zoneRows(zs.d28) + '</div>';
+  h += '<div class="card" style="--i:2"><h3>Minutes per week</h3>' + zoneChart(zs.weeks) + '<div class="muted" style="margin-top:8px">Run, ride, swim and walk sessions. Gym sessions are left out because heart rate understates lifting effort' + (zs.strengthWeek ? ' (' + fmtDur(zs.strengthWeek) + ' of strength this week)' : '') + '.</div></div>';
+  h += '<div class="card" style="--i:3"><h3>What your mix says</h3>' + ins.map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>';
+  h += '<div class="card why" style="--i:4"><h3>The zones</h3>' + ZNAME.map((nme, i) => '<b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b> ' + nme + ' · ' + ZPCT[i] + ' of max HR').join('<br>') + '<br><br>These are Garmin\'s default zone bands. If you set custom zones on your watch, the percentages differ but the minutes shown are still your watch\'s own zones.</div>';
+  return h;
+}
+function sheetZones() { return { title: 'Intensity', html: '<div class="stack">' + zonesFull() + '</div>' }; }
+function sheetRx() {
+  const r = prescribe(S.ev, S.model), ins = zoneInsights(r.zs)[1] || zoneInsights(r.zs)[0];
+  return { title: "Today's session", html: '<div class="stack"><div class="card" style="--i:0"><div class="pl"><div class="ico" style="font-size:24px">' + r.ico + '</div><div><b style="font-size:22px">' + r.head + '</b><div class="muted">' + esc(r.short) + '</div></div></div><div class="hr"></div>' + r.lines.map(l => '<div class="ins"><span>•</span><div>' + esc(l) + '</div></div>').join('') + '</div>' +
+    '<div class="card" style="--i:1"><h3>Why this</h3>' + r.why.map(l => '<div class="ins"><span>→</span><div>' + esc(l) + '</div></div>').join('') + '<div class="ins"><span>→</span><div>' + esc(ins.text) + '</div></div></div>' +
+    '<div class="card why" style="--i:2"><h3>How this is built</h3>The recovery verdict sets how hard you can go. Your own zone history sets the targets: your typical weekly Z4–5 time, when your last hard session was, and how many minutes in Z4–5 you usually do on hard days. The patterns (hard days spaced about 48 hours apart, mostly easy volume) are common endurance training practice. Your RPE logs will show over time how well the plan fits you.</div></div>' };
+}
+function sheetAct(id) {
+  const m = S.model, a = m.acts.find(x => String(x.id) === String(id)); if (!a) return null;
+  const z = a.zones, t = sumZ(z), hi = hiSec(z), rs = rpeOf(m, a.id), ft = rs ? feltText(m, rs) : null;
+  let kind;
+  if (isStrength(a)) kind = 'Strength session. Heart rate understates lifting effort, so treat these zones as a rough guide only.';
+  else if (!t) kind = 'No heart rate zone data was recorded for this session.';
+  else if (hi >= 480 || z[4] >= 180) kind = 'Intensity session: ' + fmtZ(hi) + ' in Z4–5, including ' + fmtZ(z[4]) + ' in Z5.';
+  else if ((z[0] + z[1]) / t >= 0.8) kind = 'Easy aerobic session: ' + Math.round((z[0] + z[1]) / t * 100) + '% in Z1–2.';
+  else if (z[2] / t >= 0.4) kind = 'Gray-zone session: ' + Math.round(z[2] / t * 100) + '% in Z3. Too hard to count as easy, too easy to count as a hard day.';
+  else kind = 'Mixed session: ' + Math.round((z[0] + z[1]) / t * 100) + '% easy, ' + Math.round(z[2] / t * 100) + '% in Z3, ' + Math.round(hi / t * 100) + '% in Z4–5.';
+  return { title: actLabel(a), html: '<div class="stack"><div class="card" style="--i:0"><div class="t" style="display:flex;gap:12px;align-items:center"><div class="em" style="width:46px;height:46px;border-radius:15px;display:grid;place-items:center;font-size:23px;background:rgba(122,124,255,.2)">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div><b style="font-size:17px">' + esc(actLabel(a)) + '</b><div class="dim">' + fmtDate(a.date) + '</div></div></div><div class="stats3"><div><b>' + fmtDur(a.dur) + '</b><span>Time</span></div><div><b>' + (a.avgHr ? Math.round(a.avgHr) : '–') + '</b><span>Avg HR</span></div><div><b>' + (a.maxHr ? Math.round(a.maxHr) : '–') + '</b><span>Max HR</span></div></div></div>' +
+    '<div class="card" style="--i:1"><h3>Time in zones</h3>' + zoneStrip(z) + '<div style="height:12px"></div>' + zoneRows(z) + '<div class="muted" style="margin-top:12px">' + esc(kind) + '</div></div>' +
+    '<div class="card" style="--i:2"><div class="stats3"><div><b>' + a.load + '</b><span>HR load</span></div><div><b>' + (rs ? rs.entry.rpe : '–') + '</b><span>RPE</span></div><div><b>' + (rs ? rs.srpe : '–') + '</b><span>RPE load</span></div></div>' + (ft ? '<div style="margin-top:10px"><span class="delta ' + ft.cls + '">' + ft.text + '</span></div>' : '') + (!rs ? '<div class="muted" style="margin-top:10px">No RPE matched to this session.</div>' : '') + '</div></div>' };
+}
+
 function bindCharts(root) {
   $$('.chart', root).forEach(el => {
     const meta = CH[el.dataset.cid]; if (!meta) return;
@@ -600,8 +727,8 @@ const ICON = {
   x: IC('<path d="M6 6l12 12M18 6 6 18"/>'),
 };
 const TRGB = { push: '52,245,197', normal: '90,184,255', ease: '255,170,70', recover: '255,95,141' };
-const ACT_EMOJI = { running: '🏃', trail_running: '🏃', treadmill_running: '🏃', cycling: '🚴', indoor_cycling: '🚴', road_biking: '🚴', walking: '🚶', hiking: '🥾', strength_training: '🏋️', other: '🏋️', uncategorized: '🏋️', swimming: '🏊', lap_swimming: '🏊', yoga: '🧘' };
-const actLabel = a => (a.name && !/^(other|activity|untitled|uncategorized)$/i.test(a.name.trim())) ? a.name : (a.type === 'other' || a.type === 'uncategorized') ? 'Gym' : a.type.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
+const ACT_EMOJI = { running: '🏃', trail_running: '🏃', treadmill_running: '🏃', cycling: '🚴', indoor_cycling: '🚴', road_biking: '🚴', walking: '🚶', hiking: '🥾', strength_training: '🏋️', other: '🏋️', uncategorized: '🏋️', fitness_equipment: '🏋️', swimming: '🏊', lap_swimming: '🏊', yoga: '🧘' };
+const actLabel = a => (a.name && !/^(other|activity|untitled|uncategorized|gym ?& ?fitness equipment|fitness equipment)$/i.test(a.name.trim())) ? a.name : (a.type === 'other' || a.type === 'uncategorized' || a.type === 'fitness_equipment') ? 'Gym' : a.type.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 
 /* ================= state & render ================= */
 const S = { mode: 'login', tab: 'today', model: null, ev: null, plan: null, i: 0, source: '', loading: false, err: '', demo: null, sheet: null };
@@ -696,10 +823,12 @@ function hero(ev) {
 function viewToday() {
   const m = S.model, ev = S.ev, p = S.plan, T = ev.tier ? TIERS[ev.tier] : null;
   let h = header('greet', fmtDate(ev.day.date) + ' · ' + syncText()) + '<div class="stack">' + hero(ev);
-  h += '<div class="grid2"><div class="card sug" style="--i:2;--tr:' + (T ? TRGB[ev.tier] : '122,155,255') + '"><div class="ico">' + (T ? T.ico : '📡') + '</div><div><b>' + (T ? T.head : 'Collecting data') + '</b><p>' + (T ? T.body : 'Train as you feel. Advice starts after ' + RULES.minLive + ' days.') + '</p></div></div>';
+  const rx = prescribe(ev, m);
+  h += '<div class="grid2"><div class="card sug tap" data-open="rx" role="button" style="--i:2;--tr:' + (T ? TRGB[ev.tier] : '122,155,255') + '"><div class="ico">' + rx.ico + '</div><div><b>' + rx.head + '</b><p>' + esc(rx.short) + '</p></div></div>';
   const F = ev.focus ? FOCUS[ev.focus] : null;
   h += '<div class="card sug" style="--i:3;--tr:155,123,255"><div class="ico">🧠</div><div><b>Focus: ' + (F ? F.name : '–') + '</b><p>' + (F ? F.body : 'Needs a night of sleep and a Body Battery reading.') + '</p></div></div></div>';
   h += '<div class="grid2">' + tile('rhr', 4) + tile('sleep', 5) + tile('bb', 6) + tile('stress', 7) + '</div>';
+  h += intensityCard(7.5);
   // load
   const w = ev.week, items = []; for (let k = 13; k >= 0; k--) { const dt = addDays(ev.day.date, -k); items.push({ label: String(parseInt(dt.slice(8), 10)), v: m.loadBy[dt] || 0, tip: fmtDay(dt), cur: dt === ev.day.date }); }
   h += '<div class="card act tap" style="--i:8" data-tab="training" role="button"><div class="row"><div class="eyebrow">Training load · this week</div><span class="dim">Details ›</span></div><div class="row" style="margin-top:8px;align-items:baseline"><div class="big num">' + w.done + '</div><div class="muted">' + (w.target ? 'typical week ' + w.target : 'typical week unlocks after 2 full weeks') + '</div></div>' +
@@ -711,8 +840,8 @@ function viewToday() {
     '<div class="pl"><div class="ico">📈</div><div><b>' + (p.week.target ? Math.max(0, p.week.target - p.week.done) + ' load points left' : 'Weekly budget not ready') + '</b><div class="muted">' + (p.week.target ? 'before you pass a typical week' : 'Appears after 2 full weeks of training') + '</div></div></div></div>';
   // last activity
   const a = m.acts[0];
-  if (a) h += '<div class="card act tap" style="--i:10" data-tab="training" role="button"><div class="eyebrow" style="margin-bottom:10px">Latest session</div><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div></div>' +
-    '<div class="stats3"><div><b>' + fmtDur(a.dur) + '</b><span>Time</span></div><div><b>' + (a.avgHr ? Math.round(a.avgHr) : '–') + '</b><span>Avg HR</span></div><div><b>' + a.load + '</b><span>Load</span></div></div>' + zoneStrip(a.zones) + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return '<div class="chips" style="justify-content:flex-start;margin-top:12px"><span class="chip">RPE ' + rs.entry.rpe + '</span>' + (ft ? '<span class="chip">' + ft.text + '</span>' : '') + '</div>'; })() + '</div>';
+  if (a) h += '<div class="card act tap" style="--i:10" data-open="act:' + a.id + '" role="button"><div class="eyebrow" style="margin-bottom:10px">Latest session</div><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div></div>' +
+    '<div class="stats3"><div><b>' + fmtDur(a.dur) + '</b><span>Time</span></div><div><b>' + (a.avgHr ? Math.round(a.avgHr) : '–') + '</b><span>Avg HR</span></div><div><b>' + a.load + '</b><span>Load</span></div></div>' + zoneStrip(a.zones) + zoneMini(a.zones) + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return '<div class="chips" style="justify-content:flex-start;margin-top:12px"><span class="chip">RPE ' + rs.entry.rpe + '</span>' + (ft ? '<span class="chip">' + ft.text + '</span>' : '') + '</div>'; })() + '</div>';
   h += '</div><div class="foot">Rules v' + RULES.version + ' are hypotheses, not medical advice. <button data-open="verdict">How it works</button></div>';
   return h;
 }
@@ -762,16 +891,17 @@ function viewTraining() {
   for (let w = 7; w >= 0; w--) { const a = addDays(curWs, -7 * w), b = addDays(a, 6); let s = 0; for (const k in m.loadBy) if (k >= a && k <= b) s += m.loadBy[k]; items.push({ label: parseInt(a.slice(8), 10) + ' ' + MN[parseInt(a.slice(5, 7), 10) - 1], v: Math.round(s), tip: 'Week of ' + fmtDate(a), cur: w === 0 }); }
   let h = header('Training', ev.week.done + ' load this week') + '<div class="stack">';
   h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
+  h += '<div class="card" style="--i:1.5"><h3>Intensity · endurance</h3>' + (function () { const zs = zoneStats(m, ev.day.date); return zoneRows(zs.d28) + '<div style="height:12px"></div>' + zoneChart(zs.weeks) + '<div style="margin-top:10px">' + zoneInsights(zs).map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>'; })() + '</div>';
   h += rpeCard();
   const vo = m.days.filter(d => isNum(d.vo2));
   if (vo.length >= 2) h += '<div class="card" style="--i:2"><div class="row"><div><div class="eyebrow">VO₂ max</div><div class="big num" style="margin-top:6px">' + vo[vo.length - 1].vo2 + '</div></div><div style="width:150px">' + spark(vo.map(d => d.vo2), { color: '#34f5c5' }) + '</div></div></div>';
   h += '<div class="card" style="--i:3"><h3>Recent sessions</h3>';
   if (!m.acts.length) h += '<div class="muted">No sessions recorded yet.</div>';
   m.acts.slice(0, 12).forEach((a, i) => {
-    h += (i ? '<div class="hr"></div>' : '') + '<div class="act"><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div style="flex:1"><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div><div class="num" style="text-align:right"><b>' + a.load + '</b><div class="dim">load</div></div></div>' +
-      '<div class="muted" style="margin-top:8px">' + fmtDur(a.dur) + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + (a.avgHr ? ' · avg ' + Math.round(a.avgHr) + ' bpm' : '') + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return ' · <b style="color:#fff">RPE ' + rs.entry.rpe + '</b>' + (ft ? ' <span class="delta ' + ft.cls + '" style="margin:0 0 0 4px">' + ft.text + '</span>' : ''); })() + '</div>' + zoneStrip(a.zones) + '</div>';
+    h += (i ? '<div class="hr"></div>' : '') + '<div class="act tap" data-open="act:' + a.id + '" role="button"><div class="t"><div class="em">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div style="flex:1"><div class="nm">' + esc(actLabel(a)) + '</div><div class="dim">' + fmtDate(a.date) + '</div></div><div class="num" style="text-align:right"><b>' + a.load + '</b><div class="dim">load</div></div></div>' +
+      '<div class="muted" style="margin-top:8px">' + fmtDur(a.dur) + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + (a.avgHr ? ' · avg ' + Math.round(a.avgHr) + ' bpm' : '') + (function () { const rs = rpeOf(m, a.id); if (!rs) return ''; const ft = feltText(m, rs); return ' · <b style="color:#fff">RPE ' + rs.entry.rpe + '</b>' + (ft ? ' <span class="delta ' + ft.cls + '" style="margin:0 0 0 4px">' + ft.text + '</span>' : ''); })() + '</div>' + zoneStrip(a.zones) + zoneMini(a.zones) + '</div>';
   });
-  h += '<div class="legend">' + ['Z1', 'Z2', 'Z3', 'Z4', 'Z5'].map((z, i) => '<span><i style="background:' + ZC[i] + '"></i>' + z + '</span>').join('') + '</div></div>';
+  h += '</div>';
   return h + '</div>';
 }
 
@@ -816,7 +946,7 @@ function lockinCard() {
   const L = S.model && S.model.lockin; let body;
   if (!L || L.state === 'off') body = S.source === 'demo' ? 'Not used in demo.' : (LK_ON ? 'Not loaded yet.' : 'Not configured. Add LOCKIN_KEY in config.js.');
   else if (L.state === 'err') body = '<b style="color:var(--warn)">Not connected.</b> ' + esc(L.msg || '');
-  else body = '<div class="kv"><span class="dim">Table</span><b>' + esc(L.table) + '</b><span class="dim">Your rows</span><b>' + L.entries.length + '</b><span class="dim">With RPE</span><b>' + L.entries.filter(e => isNum(e.rpe)).length + '</b><span class="dim">Matched to watch</span><b>' + S.model.rpe.sessions.length + (S.model.rpe.loose ? ' (' + S.model.rpe.loose + ' by day)' : '') + '</b>' + (L.cols && L.cols.person ? '<span class="dim">Columns</span><b>' + [L.cols.person, L.cols.date, L.cols.cat, L.cols.rpe].filter(Boolean).map(esc).join(', ') + '</b>' : '') + '</div>';
+  else body = '<div class="kv"><span class="dim">Table</span><b>' + esc(L.table) + '</b><span class="dim">Your rows</span><b>' + L.entries.length + '</b><span class="dim">With RPE</span><b>' + L.entries.filter(e => isNum(e.rpe)).length + '</b><span class="dim">Matched to watch</span><b>' + S.model.rpe.sessions.length + (S.model.rpe.loose ? ' (' + S.model.rpe.loose + ' by day)' : '') + '</b>' + (function () { const g = S.model.rpe.diag; if (!g) return ''; return '<span class="dim">Month numbering</span><b>' + (L.monthBase === 0 ? 'starts at 0' : 'starts at 1') + (L.monthAuto ? ' (detected)' : '') + '</b><span class="dim">Your entries</span><b>' + (g.eMin || '–') + ' to ' + (g.eMax || '–') + '</b><span class="dim">Watch sessions</span><b>' + g.nAct + (g.aMin ? ' (' + g.aMin + ' to ' + g.aMax + ')' : '') + '</b><span class="dim">Entries since watch</span><b>' + g.sinceWatch + '</b><span class="dim">Days with both</span><b>' + g.both + '</b>'; })() + (L.cols && L.cols.person ? '<span class="dim">Columns</span><b>' + [L.cols.person, L.cols.date, L.cols.cat, L.cols.rpe].filter(Boolean).map(esc).join(', ') + '</b>' : '') + '</div>';
   return '<div class="card why"><h3>Lock-in Tracker</h3>' + body + '</div>';
 }
 function sheetSettings() {
@@ -829,7 +959,7 @@ function sheetSettings() {
 }
 function openSheet(key) {
   if (!S.ev && key !== 'settings') return;
-  const o = key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : SIGK[key] ? sheetSignal(key) : null;
+  const o = key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
   if (!o) return;
   const sh = $('#sheet'); $('h2', sh).textContent = o.title; const body = $('.sbody', sh); body.innerHTML = o.html; body.scrollTop = 0; post(body);
   S.sheet = key; sh.classList.add('open'); history.pushState({ sheet: key }, '');
