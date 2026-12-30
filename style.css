@@ -177,3 +177,31 @@ button{background:none;border:0;padding:0;cursor:pointer;text-align:left}
 .toast{position:fixed;left:50%;bottom:calc(var(--sab) + 92px);transform:translate(-50%,20px);padding:10px 16px;border-radius:14px;background:rgba(255,255,255,.95);color:#0a1020;font-size:13px;font-weight:700;opacity:0;transition:.3s;z-index:70;pointer-events:none}
 .toast.on{opacity:1;transform:translate(-50%,0)}
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important}}
+
+/* desktop: keep the phone layout centred */
+@media (min-width:600px){
+  .scroll{left:0;right:0;max-width:520px;margin:0 auto}
+  .tabbar{max-width:488px;margin:0 auto}
+  .sheet .panel{width:100%;max-width:520px;align-self:center}
+  .ptr{max-width:520px;margin:0 auto}
+}
+
+/* zones */
+.zrows{display:grid;gap:9px}
+.zr{display:grid;grid-template-columns:34px 1fr 78px 64px;gap:10px;align-items:center}
+.zl{display:grid;place-items:center;height:28px;border-radius:9px;font-size:12px;font-weight:800}
+.zn{font-size:13px;font-weight:700;line-height:1.15}
+.zn .zp{display:block;font-style:italic;font-size:10.5px;color:var(--dim);font-weight:600}
+.zb{height:9px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
+.zb i{display:block;height:100%;border-radius:99px;animation:grow .9s cubic-bezier(.2,.8,.2,1) .2s both;transform-origin:left}
+.zv{text-align:right}
+.zv b{display:block;font-size:14px}
+.zv i{display:block;font-style:normal;font-size:11px;color:var(--dim)}
+.zgrid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:10px}
+.zgrid div{text-align:center;background:rgba(255,255,255,.05);border-radius:11px;padding:6px 2px}
+.zgrid div.z5{background:rgba(255,79,109,.14);box-shadow:inset 0 0 0 1px rgba(255,79,109,.3)}
+.zgrid b{display:block;font-size:11px;font-weight:800;letter-spacing:.04em}
+.zgrid span{font-size:13px;font-weight:800}
+.ins{display:flex;gap:10px;padding:7px 0;font-size:13.5px;color:var(--mut);line-height:1.45}
+.ins span{flex:0 0 22px;text-align:center}
+.ins+.ins{border-top:1px solid rgba(255,255,255,.06)}
