@@ -107,11 +107,11 @@ async function loadLive() {
 }
 
 /* ================= Lock-in Tracker (read-only, your own rows only) ================= */
-const LK = { url: (CFG.LOCKIN_URL || '').replace(/\/+$/, ''), key: CFG.LOCKIN_KEY || '', name: (CFG.LOCKIN_NAME || '').trim(), table: CFG.LOCKIN_TABLE || '' };
-const LK_ON = !!(LK.url && LK.key && LK.name);
+const LK = { url: (CFG.LOCKIN_URL || '').replace(/\/+$/, ''), key: CFG.LOCKIN_KEY || '', name: (CFG.LOCKIN_NAME || '').trim(), table: CFG.LOCKIN_TABLE || '', idx: (CFG.LOCKIN_PERSON_INDEX === 0 || CFG.LOCKIN_PERSON_INDEX) && String(CFG.LOCKIN_PERSON_INDEX).trim() !== '' ? Number(CFG.LOCKIN_PERSON_INDEX) : null };
+const LK_ON = !!(LK.url && LK.key && (LK.name || LK.idx != null));
 const LK_COLS = {
-  person: ['name', 'user', 'user_name', 'username', 'who', 'person', 'player', 'member', 'athlete', 'participant'],
-  date: ['date', 'workout_date', 'logged_at', 'created_at', 'day', 'timestamp', 'ts', 'inserted_at'],
+  person: ['name', 'user', 'user_name', 'username', 'who', 'person', 'player', 'member', 'athlete', 'participant', 'person_name', 'person_index', 'person_idx', 'person_id', 'user_id', 'member_id'],
+  date: ['date', 'day_key', 'workout_date', 'logged_at', 'created_at', 'day', 'date_key', 'timestamp', 'ts', 'inserted_at'],
   cat: ['category', 'type', 'activity', 'kind', 'workout_type', 'sport'],
   rpe: ['rpe'],
   run: ['run_type', 'runtype', 'run_kind', 'runkind', 'subtype'],
@@ -126,10 +126,21 @@ async function lk(path) {
 }
 const lkPick = (row, list) => { const keys = Object.keys(row); for (const c of list) { const k = keys.find(x => x.toLowerCase() === c); if (k) return k; } return null; };
 function lkDate(v) {
-  if (v == null) return null;
-  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) return v;
-  const d = new Date(v); if (isNaN(d)) return null;
-  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  if (v == null || v === '') return null;
+  const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  if (typeof v === 'string') {
+    const m1 = v.match(/(\d{4})-(\d{2})-(\d{2})/); if (m1 && !/T\d/.test(v)) return m1[1] + '-' + m1[2] + '-' + m1[3];
+    if (/^\d{8}$/.test(v)) return v.slice(0, 4) + '-' + v.slice(4, 6) + '-' + v.slice(6, 8);
+    if (/^\d+(\.\d+)?$/.test(v)) v = Number(v);
+  }
+  if (typeof v === 'number') {
+    if (v >= 19000101 && v <= 21001231) { const t = String(Math.round(v)); return t.slice(0, 4) + '-' + t.slice(4, 6) + '-' + t.slice(6, 8); }
+    if (v > 1e11) return ymd(new Date(v));
+    if (v > 1e9) return ymd(new Date(v * 1000));
+    if (v > 10000 && v < 30000) return new Date(v * 86400000).toISOString().slice(0, 10);
+    return null;
+  }
+  const d = new Date(v); return isNaN(d) ? null : ymd(d);
 }
 function lkCat(v) {
   const t = String(v || '').toLowerCase();
@@ -145,20 +156,30 @@ async function loadLockin() {
   if (!found) return { state: 'err', msg: emptyHit ? 'Table "' + emptyHit + '" returned no rows (empty, or hidden by access rules).' : 'No matching table found. Tried ' + tried.join(', ') + '. Set LOCKIN_TABLE in config.js.', tried };
   const col = { person: lkPick(found.row, LK_COLS.person), date: lkPick(found.row, LK_COLS.date), cat: lkPick(found.row, LK_COLS.cat), rpe: lkPick(found.row, LK_COLS.rpe), run: lkPick(found.row, LK_COLS.run) };
   if (!col.person || !col.date || !col.rpe) return { state: 'err', table: found.t, msg: 'Could not map columns in "' + found.t + '". Columns found: ' + Object.keys(found.row).join(', '), cols: col };
-  const rows = await lk(found.t + '?select=*&' + encodeURIComponent(col.person) + '=ilike.' + encodeURIComponent(LK.name) + '&order=' + encodeURIComponent(col.date) + '.desc&limit=500');
+  const sample = found.row[col.person];
+  const indexMode = /index|idx|_id$/i.test(col.person) || (sample !== null && sample !== '' && isNum(Number(sample)));
+  let filter;
+  if (indexMode) {
+    if (LK.idx == null) {
+      let counts = {};
+      try { (await lk(found.t + '?select=' + encodeURIComponent(col.person) + ',' + encodeURIComponent(col.date) + '&limit=1000')).forEach(r => { const k = String(r[col.person]); const d = lkDate(r[col.date]) || ''; const c = counts[k] || (counts[k] = { n: 0, last: '' }); c.n++; if (d > c.last) c.last = d; }); } catch (e) { /* ignore */ }
+      const list = Object.keys(counts).sort((a, b) => Number(a) - Number(b)).map(k => k + ': ' + counts[k].n + ' entries, latest ' + (counts[k].last || '?')).join(' | ');
+      return { state: 'err', table: found.t, cols: col, msg: 'Your tracker identifies people by number ("' + col.person + '"). Set LOCKIN_PERSON_INDEX in config.js to your number. It is your position in the tracker\'s "Who are you?" list, starting at 0.' + (list ? ' Entries per number: ' + list + '.' : '') };
+    }
+    filter = encodeURIComponent(col.person) + '=eq.' + encodeURIComponent(LK.idx);
+  } else filter = encodeURIComponent(col.person) + '=ilike.' + encodeURIComponent(LK.name);
+  const rows = await lk(found.t + '?select=*&' + filter + '&order=' + encodeURIComponent(col.date) + '.desc&limit=500');
   const since = addDays(todayISO(), -120);
-  const entries = rows.map(r => ({ date: lkDate(r[col.date]), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: isNum(Number(r[col.rpe])) && r[col.rpe] !== null && r[col.rpe] !== '' ? Number(r[col.rpe]) : null }))
+  const entries = rows.map(r => ({ date: lkDate(r[col.date]), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
     .filter(e => e.date && e.date >= since);
-  if (!rows.length) {
-    let seen = []; try { seen = Array.from(new Set((await lk(found.t + '?select=' + encodeURIComponent(col.person) + '&limit=40')).map(r => r[col.person]))).slice(0, 6); } catch (e) { /* ignore */ }
-    return { state: 'err', table: found.t, cols: col, msg: 'No rows for "' + LK.name + '" in column "' + col.person + '".' + (seen.length ? ' Values seen there: ' + seen.join(', ') + '.' : '') };
-  }
+  if (!rows.length) return { state: 'err', table: found.t, cols: col, msg: 'No rows found for ' + (indexMode ? col.person + ' = ' + LK.idx : '"' + LK.name + '" in column "' + col.person + '"') + '.' };
+  if (!entries.length) return { state: 'err', table: found.t, cols: col, msg: 'Found ' + rows.length + ' rows but could not read dates from "' + col.date + '". Example format: ' + String(rows[0][col.date]).slice(0, 24) + '.' };
   return { state: 'ok', table: found.t, cols: col, entries };
 }
 
 /* ---------- RPE: match to Garmin sessions, regression, scorecard ---------- */
 const CATMAP = {
-  gym: ['strength_training', 'indoor_cardio', 'hiit', 'cardio', 'fitness_equipment', 'training'],
+  gym: ['strength_training', 'indoor_cardio', 'hiit', 'cardio', 'fitness_equipment', 'training', 'other', 'uncategorized'],
   run: ['running', 'trail_running', 'treadmill_running', 'track_running', 'virtual_run'],
   swim: ['swimming', 'lap_swimming', 'open_water_swimming', 'pool_swimming'],
   spin: ['cycling', 'indoor_cycling', 'road_biking', 'mountain_biking', 'virtual_ride', 'gravel_cycling', 'spin'],
@@ -171,18 +192,23 @@ function linreg(pts) {
   const b = sxy / sxx; return { a: my - b * mx, b, r: syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0, n };
 }
 function enrich(m) {
-  m.rpe = { sessions: [], unmatched: 0, reg: null };
+  m.rpe = { sessions: [], unmatched: 0, loose: 0, reg: null };
   const L = m.lockin; if (!L || L.state !== 'ok') return;
-  const used = new Set();
-  L.entries.filter(e => isNum(e.rpe)).sort((a, b) => (a.date < b.date ? -1 : 1)).forEach(e => {
+  const used = new Set(), entries = L.entries.filter(e => isNum(e.rpe)).sort((a, b) => (a.date < b.date ? -1 : 1)), left = [];
+  const add = (e, a, loose) => { used.add(a.id); const min = (a.dur || 0) / 60; m.rpe.sessions.push({ act: a, entry: e, loose: !!loose, srpe: Math.round(e.rpe * min), lpm: min > 0 ? a.load / min : null }); if (loose) m.rpe.loose++; };
+  // pass 1: same day and same category (watch "other" counts as gym)
+  entries.forEach(e => {
     const types = CATMAP[e.cat];
     const c = m.acts.filter(a => a.date === e.date && !used.has(a.id) && (e.cat === 'other' || (types && types.includes(a.type))));
-    if (!c.length) { m.rpe.unmatched++; return; }
-    c.sort((x, y) => (y.dur || 0) - (x.dur || 0));
-    const a = c[0]; used.add(a.id);
-    const min = (a.dur || 0) / 60;
-    m.rpe.sessions.push({ act: a, entry: e, srpe: Math.round(e.rpe * min), lpm: min > 0 ? a.load / min : null });
+    if (!c.length) { left.push(e); return; }
+    c.sort((x, y) => (y.dur || 0) - (x.dur || 0)); add(e, c[0], false);
   });
+  // pass 2: nothing of that type that day, but exactly one unclaimed session that day, so match by day
+  left.forEach(e => {
+    const c = m.acts.filter(a => a.date === e.date && !used.has(a.id));
+    if (c.length === 1) add(e, c[0], true); else m.rpe.unmatched++;
+  });
+  m.rpe.sessions.sort((x, y) => (x.act.start < y.act.start ? -1 : 1));
   const pts = m.rpe.sessions.filter(s => isNum(s.lpm)).map(s => ({ x: s.lpm, y: s.entry.rpe }));
   if (pts.length >= 8) m.rpe.reg = linreg(pts);
 }
@@ -224,6 +250,7 @@ function rpeCard() {
   let h = '<div class="card" style="--i:2"><h3>Felt vs measured</h3><div class="stats3"><div><b>' + n + '</b><span>Matched</span></div><div><b>' + (r14 == null ? '–' : r14.toFixed(1)) + '</b><span>Avg RPE 14d</span></div><div><b>' + wk + '</b><span>RPE load wk</span></div></div>';
   if (n >= 4) h += '<div style="margin-top:14px">' + scatter(R.sessions.filter(s => isNum(s.lpm)).map(s => ({ x: s.lpm, y: s.entry.rpe, label: fmtDay(s.act.date) + ' ' + actLabel(s.act) })), R.reg) + '</div>';
   h += '<div class="muted" style="margin-top:10px">' + (R.reg ? 'Your RPE rises about ' + R.reg.b.toFixed(1) + ' points per extra unit of heart rate effort' + (R.reg.r < 0.3 ? ', but the link is weak so far.' : '.') + ' Sessions above the dashed line felt harder than usual for the effort.' : n < 8 ? 'Collecting matched sessions: ' + n + ' of 8 needed to learn how your RPE relates to your heart rate.' : 'Not enough spread in effort yet to fit a relationship.') + '</div>';
+  if (R.loose) h += '<div class="dim" style="margin-top:6px">' + R.loose + ' matched by day only (the type differed).</div>';
   if (R.unmatched) h += '<div class="dim" style="margin-top:6px">' + R.unmatched + ' logged session' + (R.unmatched > 1 ? 's' : '') + ' had no matching watch recording that day.</div>';
   return h + '</div>';
 }
@@ -573,8 +600,8 @@ const ICON = {
   x: IC('<path d="M6 6l12 12M18 6 6 18"/>'),
 };
 const TRGB = { push: '52,245,197', normal: '90,184,255', ease: '255,170,70', recover: '255,95,141' };
-const ACT_EMOJI = { running: '🏃', trail_running: '🏃', treadmill_running: '🏃', cycling: '🚴', indoor_cycling: '🚴', road_biking: '🚴', walking: '🚶', hiking: '🥾', strength_training: '🏋️', swimming: '🏊', lap_swimming: '🏊', yoga: '🧘' };
-const actLabel = a => a.name || a.type.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
+const ACT_EMOJI = { running: '🏃', trail_running: '🏃', treadmill_running: '🏃', cycling: '🚴', indoor_cycling: '🚴', road_biking: '🚴', walking: '🚶', hiking: '🥾', strength_training: '🏋️', other: '🏋️', uncategorized: '🏋️', swimming: '🏊', lap_swimming: '🏊', yoga: '🧘' };
+const actLabel = a => (a.name && !/^(other|activity|untitled|uncategorized)$/i.test(a.name.trim())) ? a.name : (a.type === 'other' || a.type === 'uncategorized') ? 'Gym' : a.type.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 
 /* ================= state & render ================= */
 const S = { mode: 'login', tab: 'today', model: null, ev: null, plan: null, i: 0, source: '', loading: false, err: '', demo: null, sheet: null };
@@ -601,7 +628,7 @@ function renderView() {
   $$('.tabbar button').forEach(b => b.classList.toggle('on', b.dataset.tab === S.tab));
   let h;
   if (!S.model) h = header('Pulse', 'Loading your data') + '<div class="stack"><div class="skel"></div><div class="skel" style="height:150px"></div><div class="skel"></div></div>';
-  else if (!S.ev) h = header('Pulse', '') + '<div class="card empty"><b>No data yet</b><p>Run the garmin-pull workflow in GitHub, then pull to refresh.</p></div>';
+  else if (!S.ev) h = header('Pulse', '') + '<div class="card empty"><b>No data came back</b><p>Either the garmin-pull workflow has not stored data yet, or your login email does not match the access policy in Supabase' + (auth.s && auth.s.email ? ' (you are signed in as ' + esc(auth.s.email) + ')' : '') + '. Check Settings, then the policy emails in the SQL editor.</p></div>';
   else h = ({ today: viewToday, recovery: viewRecovery, sleep: viewSleep, training: viewTraining }[S.tab] || viewToday)();
   sc.innerHTML = h; sc.scrollTop = keep; post(sc);
 }
@@ -789,7 +816,7 @@ function lockinCard() {
   const L = S.model && S.model.lockin; let body;
   if (!L || L.state === 'off') body = S.source === 'demo' ? 'Not used in demo.' : (LK_ON ? 'Not loaded yet.' : 'Not configured. Add LOCKIN_KEY in config.js.');
   else if (L.state === 'err') body = '<b style="color:var(--warn)">Not connected.</b> ' + esc(L.msg || '');
-  else body = '<div class="kv"><span class="dim">Table</span><b>' + esc(L.table) + '</b><span class="dim">Your rows</span><b>' + L.entries.length + '</b><span class="dim">With RPE</span><b>' + L.entries.filter(e => isNum(e.rpe)).length + '</b><span class="dim">Matched to watch</span><b>' + S.model.rpe.sessions.length + '</b>' + (L.cols && L.cols.person ? '<span class="dim">Columns</span><b>' + [L.cols.person, L.cols.date, L.cols.cat, L.cols.rpe].filter(Boolean).map(esc).join(', ') + '</b>' : '') + '</div>';
+  else body = '<div class="kv"><span class="dim">Table</span><b>' + esc(L.table) + '</b><span class="dim">Your rows</span><b>' + L.entries.length + '</b><span class="dim">With RPE</span><b>' + L.entries.filter(e => isNum(e.rpe)).length + '</b><span class="dim">Matched to watch</span><b>' + S.model.rpe.sessions.length + (S.model.rpe.loose ? ' (' + S.model.rpe.loose + ' by day)' : '') + '</b>' + (L.cols && L.cols.person ? '<span class="dim">Columns</span><b>' + [L.cols.person, L.cols.date, L.cols.cat, L.cols.rpe].filter(Boolean).map(esc).join(', ') + '</b>' : '') + '</div>';
   return '<div class="card why"><h3>Lock-in Tracker</h3>' + body + '</div>';
 }
 function sheetSettings() {
