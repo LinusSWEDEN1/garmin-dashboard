@@ -213,6 +213,7 @@ async function loadLockin() {
 }
 
 
+const APP_VERSION = '4 · season plan (31 Dec)';
 /* ================= Lock-in logging, crew and seasons ================= */
 const PEOPLE = CFG.LOCKIN_PEOPLE || [
   { name: 'Linus', l: 'L', color: '#007aff' }, { name: 'Tobias', l: 'T', color: '#34c759' }, { name: 'Niklas', l: 'N', color: '#ff9500' },
@@ -1640,7 +1641,7 @@ function lockinCard() {
 function sheetSettings() {
   const demo = S.source === 'demo';
   const seg = ['push', 'normal', 'ease', 'recover', 'calib'].map(k => '<button data-act="demotier" data-v="' + k + '" class="' + (S.demo === k ? 'on' : '') + '">' + ({ push: 'Push', normal: 'Steady', ease: 'Ease', recover: 'Recover', calib: 'New' }[k]) + '</button>').join('');
-  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + prefsCard() + phaseCard() + bodyCard() + zoneSetCard() + sourcesCard() + lockinCard() +
+  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">App version</span><b>' + APP_VERSION + '</b><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + prefsCard() + phaseCard() + bodyCard() + zoneSetCard() + sourcesCard() + lockinCard() +
     (demo ? '<div class="card"><h3>Preview a state</h3><div class="seggrp">' + seg + '</div></div>' : '') +
     '<button class="btn" data-act="refresh">Refresh now</button>' + (demo ? '' : '<button class="btn ghost" data-act="clearcache">Clear saved copy</button>') + '<button class="btn ghost" data-act="signout">' + (demo ? 'Exit demo' : 'Sign out') + '</button>' +
     '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
