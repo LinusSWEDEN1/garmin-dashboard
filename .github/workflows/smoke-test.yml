@@ -1,0 +1,28 @@
+name: Smoke test
+# Runs after every upload to this repo. A red cross on the commit means the app threw an error in demo mode;
+# open the run to see which screen failed, and download "smoke-shots" to see the screens.
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: |
+          pip install playwright==1.47.0
+          python -m playwright install --with-deps chromium
+      - name: Run smoke test
+        run: python tests/smoke.py
+      - name: Save screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-shots
+          path: smoke-shots/
+          retention-days: 7
