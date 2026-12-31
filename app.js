@@ -205,7 +205,7 @@ async function loadLockin() {
   const rows = await lk(found.t + '?select=*&' + filter + '&limit=1000');
   const since = addDays(todayISO(), -120);
   const base = LK.monthBase != null ? LK.monthBase : detectMonthBase(rows.map(r => r[col.date]));
-  const entries = rows.map(r => ({ id: r.id, date: lkDate(r[col.date], base), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
+  const entries = rows.map(r => ({ id: r.id, at: r.created_at || r.inserted_at || null, date: lkDate(r[col.date], base), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
     .filter(e => e.date && e.date >= since);
   if (!rows.length) return { state: 'err', table: found.t, cols: col, msg: 'No rows found for ' + (indexMode ? col.person + ' = ' + LK.idx : '"' + LK.name + '" in column "' + col.person + '"') + '.' };
   if (!entries.length) return { state: 'err', table: found.t, cols: col, msg: 'Found ' + rows.length + ' rows but could not read dates from "' + col.date + '". Example format: ' + String(rows[0][col.date]).slice(0, 24) + '.' };
@@ -213,7 +213,7 @@ async function loadLockin() {
 }
 
 
-const APP_VERSION = '5 · sculpted body (31 Dec)';
+const APP_VERSION = '6 · one session, many sources (31 Dec)';
 /* ================= Lock-in logging, crew and seasons ================= */
 const PEOPLE = CFG.LOCKIN_PEOPLE || [
   { name: 'Linus', l: 'L', color: '#007aff' }, { name: 'Tobias', l: 'T', color: '#34c759' }, { name: 'Niklas', l: 'N', color: '#ff9500' },
@@ -243,7 +243,7 @@ async function lkReq(path, method, body, prefer) {
 async function loadCrew() {
   if (!LK_ON) return { state: 'off' };
   const cur = seasonOf(todayISO());
-  const rows = await lk(lkTable() + '?select=id,person_index,day_key,rpe,category,season&season=in.(' + Math.max(1, cur - 1) + ',' + cur + ')&limit=5000');
+  const rows = await lk(lkTable() + '?select=*&season=in.(' + Math.max(1, cur - 1) + ',' + cur + ')&limit=5000');
   return { state: 'ok', rows };
 }
 function crewRows(m) {
@@ -343,16 +343,16 @@ async function saveLog() {
   const L = S.log, m = S.model; if (!L || !L.cat) { toast('Pick a category'); return; }
   const cat = L.cat === 'run' && L.sub ? 'run:' + L.sub : L.cat;
   const ex = L.ex.map(e => ({ group: e.group, name: e.name, sets: e.sets.filter(st => isNum(st.kg) || isNum(st.reps)) })).filter(e => e.sets.length).concat(L.st.map(n => ({ kind: 'stretch', group: 'mobility', name: n, sets: [] })));
-  let id = Date.now(), warn = '';
+  let id = Date.now(), warn = '', tlRow = null;
   if (S.source !== 'demo') {
     if (!LK_ON) { toast('Lock-in is not set up in config.js'); return; }
     try { const res = await lkReq(lkTable(), 'POST', { person_index: ME(), day_key: lkKey(L.date), rpe: L.rpe || null, category: cat, season: seasonOf(L.date) }, 'return=representation'); id = res && res[0] ? res[0].id : id; }
     catch (e) { toast(e.message); return; }
-    if (ex.length) { try { await restWrite('training_log', 'POST', [{ day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex }], 'return=minimal'); } catch (e) { warn = ' Lift details failed: ' + e.message; } }
+    try { const res = await restWrite('training_log', 'POST', [{ day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex }], 'return=representation'); if (res && res[0]) tlRow = res[0]; } catch (e) { warn = ex.length ? ' Lift details failed: ' + e.message : ''; }
   }
   if (m.crew && m.crew.state === 'ok') { m.crew.rows.push({ id, person_index: ME(), day_key: lkKey(L.date), rpe: L.rpe || null, category: cat, season: seasonOf(L.date) }); m.crew._p = null; }
-  if (m.lockin && m.lockin.state === 'ok') m.lockin.entries.push({ id, date: L.date, cat: lkCat(cat), runType: L.sub || '', rpe: L.rpe || null });
-  if (ex.length && !warn) (m.tlog = m.tlog || []).push({ day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex });
+  if (m.lockin && m.lockin.state === 'ok') m.lockin.entries.push({ id, at: new Date().toISOString(), date: L.date, cat: lkCat(cat), runType: L.sub || '', rpe: L.rpe || null });
+  if (!warn) (m.tlog = m.tlog || []).push(tlRow || { day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex, created_at: new Date().toISOString() });
   if (S.source !== 'demo') store.set('model', m);
   S.log = null; closeSheet(); setModel(m, S.source); toast(warn ? 'Saved to Lock-in.' + warn : 'Workout saved');
 }
@@ -396,12 +396,12 @@ function bestLift(m, name, since) {
   return b;
 }
 function liftCard() {
-  const m = S.model, since = addDays(todayISO(), -120), any = (m.tlog || []).length;
+  const m = S.model, since = addDays(todayISO(), -120), any = (m.tlog || []).filter(t => (t.exercises || []).length).length;
   let h = '<div class="card" style="--i:1.7"><h3>Winter targets · February records</h3>';
   if (!any) return h + '<div class="muted">Log a gym session with lift details (the + button, then Gym) and your estimated maxes appear here against your February targets.</div></div>';
   h += TARGETS.map(tg => { const b = bestLift(m, tg.name, since), pct = b && tg.kg ? clamp(b.e1 / tg.kg * 100, 2, 100) : 0;
     return '<div style="margin-top:10px"><div class="row"><b>' + esc(tg.name) + '</b><span class="num">' + (b ? Math.round(b.e1) + ' kg' : '–') + (tg.kg ? '<span class="dim"> / ' + tg.kg + '</span>' : '') + '</span></div>' + (tg.kg ? '<div class="bar" style="margin:6px 0 2px"><i style="width:' + pct + '%"></i></div>' : '') + '<div class="dim">' + (b ? 'From ' + b.kg + ' kg × ' + b.reps + ' on ' + fmtDate(b.day) + (tg.kg ? ' · ' + Math.max(0, Math.round(tg.kg - b.e1)) + ' kg to go' : '') : 'No sets logged yet') + '</div></div>'; }).join('');
-  const recent = (m.tlog || []).slice(-3).reverse();
+  const recent = (m.tlog || []).filter(t => (t.exercises || []).some(e => e.kind !== 'stretch')).slice(-3).reverse();
   if (recent.length) h += '<div class="hr"></div><div class="flabel">Recent lift sessions</div>' + recent.map(t => '<div class="muted" style="margin-top:6px"><b style="color:var(--txt)">' + fmtDate(t.day) + '</b> · ' + t.exercises.filter(e => e.kind !== 'stretch').map(e => esc(e.name) + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ')).join(' · ') + '</div>').join('');
   return h + '<div class="dim" style="margin-top:10px">Estimated with the Epley formula from sets of 12 reps or fewer. A real max needs a test day.</div></div>';
 }
@@ -661,7 +661,7 @@ function muscleCard() {
 /* ---------- lift progress ---------- */
 function liftSessions(m, name) { const out = []; (m.tlog || []).forEach(t => (t.exercises || []).filter(e => e.name === name).forEach(e => { const b = Math.max(...e.sets.map(st => e1rm(st.kg, st.reps) || 0)); if (b > 0) out.push({ day: t.day, e1: b }); })); return out.sort((a, b) => (a.day < b.day ? -1 : 1)); }
 function liftProgressCard() {
-  const m = S.model; if (!(m.tlog || []).length) return '';
+  const m = S.model; if (!(m.tlog || []).some(t => (t.exercises || []).length)) return '';
   const names = Array.from(new Set((m.tlog || []).flatMap(t => (t.exercises || []).filter(e => e.kind !== 'stretch').map(e => e.name)))).map(n => ({ n, s: liftSessions(m, n) })).filter(x => x.s.length).sort((a, b) => (b.s[b.s.length - 1].day > a.s[a.s.length - 1].day ? 1 : -1)).slice(0, 6);
   const ws = weekStart(todayISO()), sets = {}; Object.keys(MUSCLES).forEach(k => { sets[k] = 0; });
   (m.tlog || []).filter(t => t.day >= ws).forEach(t => (t.exercises || []).filter(e => e.kind !== 'stretch').forEach(e => { const map = exMuscles(e); Object.keys(map).forEach(k => { if (map[k] >= 0.8) sets[k] += e.sets.length; }); }));
@@ -831,8 +831,8 @@ const nextBlock = iso => BLOCKS.find(b => b.start > iso) || null;
 function rangeOf(s) { const t = String(s || '').trim(); if (!t) return null; const m2 = t.match(/^(\d+)(?:\s*[–-]\s*(\d+))?(\+)?/); if (!m2) return null; const a = +m2[1]; return [a, m2[3] ? Infinity : m2[2] ? +m2[2] : a]; }
 function weekActuals(m) {
   const ws = weekStart(todayISO()), runs = m.acts.filter(a => a.date >= ws && /run/.test(a.type || ''));
-  const gym = crewRows(m).filter(r => r.pi === ME() && r.date >= ws && r.cat.split(':')[0] === 'gym').length || ((m.lockin && m.lockin.entries) || []).filter(e => e.date >= ws && e.cat === 'gym').length;
-  return { gym, runs: runs.length, easy: Math.round(runs.reduce((t, a) => t + (a.zones[0] + a.zones[1]) / 60, 0)), hard: m.acts.filter(a => a.date >= ws && (a.zones[3] + a.zones[4]) >= 480).length, long: Math.round(Math.max(0, ...runs.map(a => (a.dur || 0) / 60))) };
+  const wk = (m.sess || []).filter(x => x.date >= ws), gym = wk.filter(x => x.cat === 'gym').length;
+  return { gym, runs: wk.filter(x => x.cat === 'run').length, easy: Math.round(runs.reduce((t, a) => t + (a.zones[0] + a.zones[1]) / 60, 0)), hard: m.acts.filter(a => a.date >= ws && (a.zones[3] + a.zones[4]) >= 480).length, long: Math.round(Math.max(0, ...runs.map(a => (a.dur || 0) / 60))) };
 }
 function timelineHTML(today) {
   const t0 = BLOCKS[0].start, t1 = BLOCKS[BLOCKS.length - 1].end, span = dayDiff(t1, t0) + 1, pos = d => clamp(dayDiff(d, t0) / span * 100, 0, 100);
@@ -851,18 +851,18 @@ function seasonCard(i) {
     h += '<div style="margin-top:6px;padding:12px;border-radius:16px;background:' + b.color + '1f;border:1px solid ' + b.color + '55"><div class="row"><b style="font-family:var(--fd);font-size:18px">' + esc(b.name) + '</b><span class="dim">' + (left > 0 ? left + ' days left' : 'last day') + '</span></div><div class="muted" style="margin-top:4px">' + esc(b.focus) + '</div></div>';
     h += '<div class="flabel" style="margin-top:12px">This week against the plan</div>' + rows.filter(r => b.wk[r[0]]).map(r => { const rg = rangeOf(b.wk[r[0]]), v = act[r[0]], ok = rg && v >= rg[0], over = rg && v > rg[1];
       return '<div class="row" style="min-height:34px;border-bottom:1px solid rgba(255,255,255,.06)"><span style="font-size:13.5px">' + r[1] + '</span><span><b class="num" style="color:' + (over ? 'var(--warn)' : ok ? 'var(--good)' : 'var(--txt)') + '">' + v + r[2] + '</b><span class="dim"> / ' + b.wk[r[0]] + r[2] + '</span></span></div>'; }).join('') +
-      '<div class="dim" style="margin-top:8px">' + esc(b.rpe) + '. Gym counts come from Lock-in, runs and minutes from Garmin.</div>';
+      '<div class="dim" style="margin-top:8px">' + esc(b.rpe) + '. Sessions are counted once even when both the watch and your log have them.</div>';
   }
   if (nb) h += '<div class="ins" style="margin-top:10px"><span style="width:10px;height:10px;border-radius:3px;background:' + nb.color + ';flex:0 0 10px;margin-top:5px"></span><div>Next: <b style="color:var(--txt)">' + esc(nb.name) + '</b> from ' + fmtDate(nb.start) + '. ' + esc(nb.focus) + '</div></div>';
   return h + '<div class="dim" style="margin-top:8px">A draft plan around your dates. Tell Claude what to change and it will update the blocks.</div></div>';
 }
 // Fitness and fatigue: 42- and 7-day averages of daily load. Form = fitness minus fatigue.
 function loadHistory(m) {
-  const sess = (m.rpe && m.rpe.sessions) || [], used = new Set(sess.map(s => s.entry));
+  const sess = (m.rpe && m.rpe.sessions) || [];
   const ratios = sess.filter(s => isNum(s.entry.rpe) && s.act.dur > 600 && s.act.load > 0).map(s => s.act.load / (s.entry.rpe * s.act.dur / 60));
   const ratio = ratios.length >= 3 ? medOf(ratios) : 0.55, L = {};
   Object.keys(m.loadBy || {}).forEach(d => { L[d] = (L[d] || 0) + m.loadBy[d]; });
-  ((m.lockin && m.lockin.entries) || []).filter(e => !used.has(e) && e.date).forEach(e => { L[e.date] = (L[e.date] || 0) + (isNum(e.rpe) ? e.rpe : 6) * 55 * ratio; });
+  (m.sess || []).filter(x => x.src === 'log').forEach(x => { L[x.date] = (L[x.date] || 0) + (isNum(x.entry.rpe) ? x.entry.rpe : 6) * 55 * ratio; });
   return { L, ratio };
 }
 function forecast(m) {
@@ -916,10 +916,11 @@ function exportMarkdown() {
   L.push('## Daily data (last ' + days.length + ' days)', '', '| Date | Resting HR | Sleep h | Deep min | REM min | Bedtime | BB peak | Stress | Sleep breaths/min | HR load | Sessions | Lock-in RPE |', '|---|---|---|---|---|---|---|---|---|---|---|---|');
   days.forEach(d => { const s = d.sleep || {}, acts = m.acts.filter(a => a.date === d.date), rp = ((m.lockin && m.lockin.entries) || []).filter(e => e.date === d.date && isNum(e.rpe));
     L.push('| ' + d.date + ' | ' + f(d.rhr) + ' | ' + (s.total ? f(s.total / 3600) : '') + ' | ' + (s.deep ? Math.round(s.deep / 60) : '') + ' | ' + (s.rem ? Math.round(s.rem / 60) : '') + ' | ' + (isNum(s.bedMin) ? fmtClock(s.bedMin) : '') + ' | ' + f(d.bbMax) + ' | ' + f(d.stress) + ' | ' + f(s.resp) + ' | ' + (m.loadBy[d.date] || '') + ' | ' + acts.map(a => actLabel(a) + ' ' + Math.round((a.dur || 0) / 60) + 'min').join('; ') + ' | ' + rp.map(e => e.cat + ' ' + e.rpe).join('; ') + ' |'); });
+  L.push('', '## Sessions (each counted once; watch and log merged)', ...(m.sess || []).filter(x => x.date >= addDays(todayISO(), -60)).map(x => '- ' + x.date + ' · ' + x.cat + ' · ' + (x.src === 'both' ? 'watch + log' : x.src === 'watch' ? 'watch only' : 'logged only') + (x.entry && isNum(x.entry.rpe) ? ' · RPE ' + x.entry.rpe : '') + (x.act ? ' · ' + Math.round((x.act.dur || 0) / 60) + ' min' : '')));
   L.push('', '## Workouts (last 60 days, zone minutes Z1..Z5 with the zones above)', '');
   m.acts.filter(a => a.date >= addDays(todayISO(), -60)).slice().reverse().forEach(a => { const h = m.hr && m.hr[a.id], rs = rpeOf(m, a.id);
     L.push('- ' + a.date + ' · ' + actLabel(a) + ' · ' + Math.round((a.dur || 0) / 60) + ' min' + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + ' · avg HR ' + f(a.avgHr) + ', max ' + f(a.maxHr) + ' · zones ' + a.zones.map(z => Math.round(z / 60)).join('/') + ' min · load ' + a.load + (rs ? ' · RPE ' + rs.entry.rpe : '') + (h && h.best && h.best['1200'] ? ' · best 20 min HR ' + Math.round(h.best['1200']) : '')); });
-  if ((m.tlog || []).length) { L.push('', '## Lift log', ''); m.tlog.slice(-40).forEach(t => { const lifts = t.exercises.filter(e => e.kind !== 'stretch'), str = t.exercises.filter(e => e.kind === 'stretch'); L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + lifts.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; ') + (str.length ? (lifts.length ? '; ' : '') + 'stretches: ' + str.map(e => e.name).join(', ') : '')); }); }
+  if ((m.tlog || []).some(t => (t.exercises || []).length)) { L.push('', '## Lift log', ''); m.tlog.filter(t => (t.exercises || []).length).slice(-40).forEach(t => { const lifts = t.exercises.filter(e => e.kind !== 'stretch'), str = t.exercises.filter(e => e.kind === 'stretch'); L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + lifts.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; ') + (str.length ? (lifts.length ? '; ' : '') + 'stretches: ' + str.map(e => e.name).join(', ') : '')); }); }
   if ((m.body || []).length) { L.push('', '## Body measurements', ''); m.body.slice(-20).forEach(r => L.push('- ' + r.day + ': ' + [isNum(r.weight_kg) ? r.weight_kg + ' kg' : '', isNum(r.bodyfat_pct) ? r.bodyfat_pct + '% fat' : ''].filter(Boolean).concat(Object.keys(r.c || {}).map(k => k + ' ' + r.c[k] + ' cm')).join(', '))); }
   const blk = blockAt(todayISO()), fc = forecast(m), fl = fc.pts.filter(p => p.past).slice(-1)[0];
   L.push('', '## Season plan', ...BLOCKS.map(b => '- ' + b.start + ' to ' + b.end + ': ' + b.name + ' (gym ' + b.wk.gym + ', runs ' + b.wk.runs + ', easy ' + b.wk.easy + ' min, hard ' + b.wk.hard + (b.wk.long ? ', long run ' + b.wk.long + ' min' : '') + '). ' + b.focus), '- Current block: ' + (blk ? blk.name : 'none'));
@@ -980,23 +981,80 @@ function applyZones(m) {
   });
   m.zinfo = { set: set.id, nHr, n: m.acts.length };
 }
+/* ---------- one session, many sources: watch activity + Lock-in entry + lift details ---------- */
+// Each workout is counted once. Pairing order: your manual links, then logging time (an entry logged during or
+// soon after a watch activity belongs to it), then order within the day. Categories must fit, so an outdoor run
+// never pairs with a gym session.
+const actStartMs = a => { const t = Date.parse(String(a.start || '').replace(' ', 'T')); return isFinite(t) ? t : Date.parse(a.date + 'T12:00:00'); };
+const localISO = ms => { const d = new Date(ms); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+function catFit(cat, type) { const types = CATMAP[cat], t = type || ''; if (types && types.includes(t)) return 2; if (cat === 'other') return /run|cycl|swim|bik|ride/.test(t) ? 0 : 1; return 0; }
+function mergeSessions(m) {
+  const L = m.lockin, entries = L && L.state === 'ok' ? L.entries.filter(e => e.date) : [], tl = m.tlog || [];
+  const tByL = {}; tl.forEach(t => { if (t.lockin_id != null) tByL[String(t.lockin_id)] = t; });
+  const links = {}; tl.forEach(t => { if (t.lockin_id != null && t.garmin_id != null) links[String(t.lockin_id)] = String(t.garmin_id); });
+  entries.forEach(e => { const t = tByL[String(e.id)], at = (t && t.created_at) || e.at; const ms = at ? Date.parse(at) : NaN; e.atMs = isFinite(ms) && localISO(ms) === e.date ? ms : null; });
+  const days = Array.from(new Set(entries.map(e => e.date).concat(m.acts.map(a => a.date)))).sort(), out = [], pairs = [];
+  days.forEach(day => {
+    const E = entries.filter(e => e.date === day).sort((x, y) => ((x.atMs || 0) - (y.atMs || 0)) || (+x.id - +y.id || 0)), A = m.acts.filter(a => a.date === day).sort((x, y) => actStartMs(x) - actStartMs(y));
+    const usedA = new Set(), usedE = new Set(), P = [];
+    E.forEach(e => { const l = links[String(e.id)]; if (l == null) return; usedE.add(e); if (l === '-1') return; const a = A.find(x => String(x.id) === l && !usedA.has(x.id)); if (a) { usedA.add(a.id); P.push({ e, a, how: 'linked' }); } });
+    E.filter(e => !usedE.has(e) && e.atMs).forEach(e => {
+      let best = null;
+      A.forEach(a => { if (usedA.has(a.id) || !catFit(e.cat, a.type)) return; const s = actStartMs(a), en = s + (a.dur || 0) * 1000, gap = e.atMs < s - 20 * 60e3 ? s - e.atMs : e.atMs > en + 3 * 3600e3 ? e.atMs - en : 0;
+        if (!best || gap < best.gap || (gap === best.gap && catFit(e.cat, a.type) > catFit(e.cat, best.a.type))) best = { a, gap }; });
+      if (best && best.gap <= 2 * 3600e3) { usedA.add(best.a.id); usedE.add(e); P.push({ e, a: best.a, how: 'time' }); }
+    });
+    E.filter(e => !usedE.has(e)).forEach(e => {
+      const c = A.filter(a => !usedA.has(a.id) && catFit(e.cat, a.type)).sort((x, y) => (catFit(e.cat, y.type) - catFit(e.cat, x.type)) || (actStartMs(x) - actStartMs(y)));
+      if (c.length) { usedA.add(c[0].id); usedE.add(e); P.push({ e, a: c[0], how: 'order' }); }
+    });
+    P.forEach(p => { pairs.push(p); out.push({ key: 'e' + p.e.id, date: day, t: actStartMs(p.a), act: p.a, entry: p.e, tlog: tByL[String(p.e.id)] || null, how: p.how }); });
+    E.filter(e => !usedE.has(e)).forEach(e => out.push({ key: 'e' + e.id, date: day, t: e.atMs || Date.parse(day + 'T12:00:00'), act: null, entry: e, tlog: tByL[String(e.id)] || null, how: links[String(e.id)] === '-1' ? 'linked' : '' }));
+    A.filter(a => !usedA.has(a.id)).forEach(a => out.push({ key: 'a' + a.id, date: day, t: actStartMs(a), act: a, entry: null, tlog: null, how: '' }));
+  });
+  out.forEach(s => { s.cat = s.entry ? s.entry.cat : (CATMAP.run.includes(s.act.type) ? 'run' : CATMAP.swim.includes(s.act.type) ? 'swim' : CATMAP.spin.includes(s.act.type) ? 'spin' : 'gym'); s.src = s.act && s.entry ? 'both' : s.act ? 'watch' : 'log'; });
+  m.sess = out.sort((x, y) => x.t - y.t);
+  return pairs;
+}
+function sessionsCard(i) {
+  const m = S.model, since = addDays(todayISO(), -6), list = (m.sess || []).filter(s => s.date >= since).slice().reverse();
+  if (!list.length) return '';
+  const badge = s => s.src === 'both' ? '<span class="delta up" style="margin:0">Watch + log</span>' : s.src === 'watch' ? '<span class="delta" style="margin:0;background:rgba(255,255,255,.08);color:var(--mut)">Watch only</span>' : '<span class="delta" style="margin:0;background:rgba(255,194,75,.16);color:#ffc24b">Logged only</span>';
+  return '<div class="card" style="--i:' + i + '"><div class="row"><h3 style="margin:0">Sessions this week</h3><span class="dim">Each counted once</span></div>' + list.map(s => {
+    const lifts = s.tlog ? (s.tlog.exercises || []).filter(e => e.kind !== 'stretch').length : 0, tm = s.act || s.entry.atMs ? new Date(s.t).toTimeString().slice(0, 5) : '';
+    return '<div class="tap" role="button" data-open="sess:' + s.key + '" style="display:grid;grid-template-columns:52px 1fr auto;gap:10px;align-items:center;min-height:56px;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer"><div><b style="font-family:var(--fd)">' + DN[dow(s.date)].slice(0, 3) + '</b><div class="dim">' + (tm || '–') + '</div></div><div><div style="font-weight:700">' + (catEmoji[s.cat] || '⚡') + ' ' + esc(s.entry ? catText(s.entry.cat + (s.entry.runType ? ':' + s.entry.runType : '')) : actLabel(s.act)) + '</div><div class="dim">' + [s.act ? Math.round((s.act.dur || 0) / 60) + ' min · avg HR ' + Math.round(s.act.avgHr || 0) : '', s.entry && isNum(s.entry.rpe) ? 'RPE ' + s.entry.rpe : '', lifts ? lifts + ' lift' + (lifts > 1 ? 's' : '') : ''].filter(Boolean).join(' · ') + '</div></div>' + badge(s) + '</div>';
+  }).join('') + '<div class="dim" style="margin-top:8px">A watch recording and a logged workout are paired by when you logged it and the type of training, so nothing is counted twice. Tap a session to fix a pairing.</div></div>';
+}
+function sheetSession(key) {
+  const m = S.model, s = (m.sess || []).find(x => x.key === key);
+  if (!s) return { title: 'Session', html: '<div class="muted">This session is no longer in the data.</div>' };
+  let h = '<div class="stack"><div class="card"><div class="kv"><span class="dim">Date</span><b>' + fmtDate(s.date) + '</b><span class="dim">Sources</span><b>' + (s.src === 'both' ? 'Watch and your log' : s.src === 'watch' ? 'Watch only' : 'Your log only') + '</b>' + (s.how ? '<span class="dim">Paired by</span><b>' + ({ linked: 'you', time: 'logging time', order: 'order in the day' }[s.how]) + '</b>' : '') + (s.act ? '<span class="dim">Watch</span><b>' + esc(actLabel(s.act)) + ', ' + Math.round((s.act.dur || 0) / 60) + ' min</b>' : '') + (s.entry ? '<span class="dim">Logged</span><b>' + esc(catText(s.entry.cat + (s.entry.runType ? ':' + s.entry.runType : ''))) + (isNum(s.entry.rpe) ? ', RPE ' + s.entry.rpe : '') + '</b>' : '') + '</div></div>';
+  if (s.entry) {
+    const acts = m.acts.filter(a => a.date === s.date);
+    h += '<div class="card"><h3>Which watch recording is this?</h3>' + acts.map(a => { const on = s.act && s.act.id === a.id; return '<button class="chip' + (on ? ' on' : '') + '" style="display:flex;width:100%;justify-content:space-between;margin-top:8px;padding:12px" data-act="sesslink" data-e="' + s.entry.id + '" data-a="' + a.id + '"><span>' + (on ? '✓ ' : '') + esc(actLabel(a)) + '</span><span class="dim">' + new Date(actStartMs(a)).toTimeString().slice(0, 5) + ' · ' + Math.round((a.dur || 0) / 60) + ' min</span></button>'; }).join('') + '<button class="chip' + (!s.act ? ' on' : '') + '" style="display:flex;width:100%;margin-top:8px;padding:12px" data-act="sesslink" data-e="' + s.entry.id + '" data-a="-1">' + (!s.act ? '✓ ' : '') + 'No watch recording</button><div class="dim" style="margin-top:10px">Your choice is saved and always wins over the automatic pairing.</div></div>';
+  } else h += '<div class="card why">This recording has no logged workout. Log one with the + button (same day and type) and it pairs with this recording automatically.</div>';
+  return { title: s.entry ? catText(s.entry.cat) : actLabel(s.act), html: h + '</div>' };
+}
+async function linkSession(entryId, garminId) {
+  const m = S.model, e = ((m.lockin && m.lockin.entries) || []).find(x => String(x.id) === String(entryId)); if (!e) return;
+  const row = (m.tlog || []).find(t => String(t.lockin_id) === String(entryId)), gid = +garminId;
+  try {
+    if (S.source !== 'demo') {
+      if (row && row.id) await restWrite('training_log?id=eq.' + row.id, 'PATCH', { garmin_id: gid });
+      else { const res = await restWrite('training_log', 'POST', [{ day: e.date, lockin_id: +entryId || null, category: e.cat, rpe: isNum(e.rpe) ? e.rpe : null, exercises: [], garmin_id: gid }], 'return=representation'); if (res && res[0]) (m.tlog = m.tlog || []).push(res[0]); }
+    } else if (!row) (m.tlog = m.tlog || []).push({ day: e.date, lockin_id: entryId, category: e.cat, exercises: [], garmin_id: gid });
+  } catch (err) { toast(err.message.indexOf('400') >= 0 ? 'Run schema_training_v2.sql in Supabase first' : err.message); return; }
+  if (row) row.garmin_id = gid;
+  if (S.source !== 'demo') store.set('model', m);
+  setModel(m, S.source); refreshSheet(); toast('Pairing saved');
+}
+
 function enrich(m) {
   m.rpe = { sessions: [], unmatched: 0, loose: 0, reg: null };
-  const L = m.lockin; if (!L || L.state !== 'ok') return;
-  const used = new Set(), entries = L.entries.filter(e => isNum(e.rpe)).sort((a, b) => (a.date < b.date ? -1 : 1)), left = [];
-  const add = (e, a, loose) => { used.add(a.id); const min = (a.dur || 0) / 60; m.rpe.sessions.push({ act: a, entry: e, loose: !!loose, srpe: Math.round(e.rpe * min), lpm: min > 0 ? a.load / min : null }); if (loose) m.rpe.loose++; };
-  // pass 1: same day and same category (watch "other" counts as gym)
-  entries.forEach(e => {
-    const types = CATMAP[e.cat];
-    const c = m.acts.filter(a => a.date === e.date && !used.has(a.id) && (e.cat === 'other' || (types && types.includes(a.type))));
-    if (!c.length) { left.push(e); return; }
-    c.sort((x, y) => (y.dur || 0) - (x.dur || 0)); add(e, c[0], false);
-  });
-  // pass 2: nothing of that type that day, but exactly one unclaimed session that day, so match by day
-  left.forEach(e => {
-    const c = m.acts.filter(a => a.date === e.date && !used.has(a.id));
-    if (c.length === 1) add(e, c[0], true); else m.rpe.unmatched++;
-  });
+  const L = m.lockin; if (!L || L.state !== 'ok') { mergeSessions(m); return; }
+  const add = (e, a) => { const min = (a.dur || 0) / 60; m.rpe.sessions.push({ act: a, entry: e, loose: false, srpe: Math.round(e.rpe * min), lpm: min > 0 ? a.load / min : null }); };
+  mergeSessions(m).filter(p => isNum(p.e.rpe)).forEach(p => add(p.e, p.a));
+  m.rpe.unmatched = (m.sess || []).filter(x => x.src === 'log').length;
   m.rpe.sessions.sort((x, y) => (x.act.start < y.act.start ? -1 : 1));
   const ed = L.entries.map(e => e.date).filter(Boolean).sort(), ad = m.acts.map(a => a.date).sort(), aset = new Set(ad);
   m.rpe.diag = { eMin: ed[0] || null, eMax: ed[ed.length - 1] || null, aMin: ad[0] || null, aMax: ad[ad.length - 1] || null, nAct: m.acts.length, sinceWatch: ad.length ? ed.filter(d => d >= ad[0]).length : 0, both: Array.from(new Set(ed)).filter(d => aset.has(d)).length };
@@ -1716,6 +1774,7 @@ function viewTraining() {
   let h = header('Training', ev.week.done + ' load this week') + '<div class="stack">';
   h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
   h += '<div class="card" style="--i:1.5"><h3>Intensity · endurance</h3>' + (function () { const zs = zoneStats(m, ev.day.date); return zoneRows(zs.d28) + '<div style="height:12px"></div>' + zoneChart(zs.weeks) + '<div style="margin-top:10px">' + zoneInsights(zs).map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>'; })() + '</div>';
+  h += sessionsCard(1.6);
   h += calibCard();
   h += muscleCard();
   h += liftCard();
@@ -1793,7 +1852,7 @@ function sheetSettings() {
     '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
 }
 function buildSheet(key) {
-  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key === 'log' ? sheetLog() : key === 'caps' ? sheetCaps() : key.startsWith('lift:') ? sheetLift(key.slice(5)) : key === 'crew' ? sheetCrew() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
+  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key === 'log' ? sheetLog() : key === 'caps' ? sheetCaps() : key.startsWith('lift:') ? sheetLift(key.slice(5)) : key.startsWith('sess:') ? sheetSession(key.slice(5)) : key === 'crew' ? sheetCrew() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
 }
 function refreshSheet() {
   if (!S.sheet) return; const o = buildSheet(S.sheet), sh = $('#sheet'); if (!o || !sh) return;
@@ -1831,6 +1890,7 @@ async function restWrite(path, method, body, prefer) {
   const go = async () => fetch(BASE + '/rest/v1/' + path, { method, headers: { apikey: KEY, Authorization: 'Bearer ' + (await auth.token()), 'Content-Type': 'application/json', Prefer: prefer || 'return=minimal' }, body: body == null ? undefined : JSON.stringify(body) });
   let r = await go(); if (r.status === 401) { await auth.refresh(); r = await go(); }
   if (!r.ok) throw new Error('Save failed (' + r.status + ')' + (r.status === 404 ? ': a table is missing, run the matching schema file in Supabase' : r.status === 403 || r.status === 401 ? ': check the access policy' : ''));
+  return String(prefer || '').indexOf('representation') >= 0 ? r.json().catch(() => null) : null;
 }
 
 /* ---------- body trend charts ---------- */
@@ -2078,6 +2138,7 @@ function act(a, t) {
   else if (a === 'layout') { store.set('layout', t.dataset.v); applyLayout(); renderView(); refreshSheet(); }
   else if (a === 'exportmd') downloadExport();
   else if (a === 'savecaps') saveCaps();
+  else if (a === 'sesslink') linkSession(t.dataset.e, t.dataset.a);
   else if (a === 'copymd') copyExport();
   else if (a === 'bodymetric') { S.bodyMetric = t.dataset.v; refreshSheet(); }
   else if (a === 'estbf') estimateBF();
