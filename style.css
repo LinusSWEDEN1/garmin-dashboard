@@ -239,9 +239,9 @@ select.inp{background-image:none}
 .chiprow .chip{padding:7px 12px;line-height:1.2}
 
 /* logging */
-.logcat{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 2px;border-radius:14px;border:1.5px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);font:700 11.5px Inter,system-ui,sans-serif;color:var(--mut);text-align:center;min-height:64px;justify-content:center}
+.logcat{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 2px;border-radius:14px;border:1.5px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);font:700 11.5px var(--fb);color:var(--mut);text-align:center;min-height:64px;justify-content:center}
 .logcat.on{border-color:rgba(122,155,255,.8);background:rgba(122,155,255,.16);color:#fff}
-.rpeb{aspect-ratio:1;border-radius:50%;border:1.5px solid rgba(255,255,255,.16);font:700 13px Inter,system-ui,sans-serif;color:var(--txt);text-align:center;min-height:30px}
+.rpeb{aspect-ratio:1;border-radius:50%;border:1.5px solid rgba(255,255,255,.16);font:700 13px var(--fb);color:var(--txt);text-align:center;min-height:30px}
 .ibtn.plus{background:linear-gradient(135deg,#4f7bff,#9b5cff);border-color:transparent}
 /* web layout */
 body.web .scroll{left:0;right:0;max-width:1360px;margin:0 auto;padding:24px 32px 48px 140px}
@@ -256,3 +256,11 @@ body.web .toast{bottom:32px}
 body.web .scroll>.stack{grid-auto-flow:dense}
 body.web .sheet .panel{transform:translateY(100vh)}
 body.web .sheet.open .panel{transform:none}
+
+/* typography: Familjen Grotesk (designed in Stockholm) for headings and numbers, Instrument Sans for reading */
+:root{--fd:'Familjen Grotesk','Instrument Sans',system-ui,sans-serif;--fb:'Instrument Sans',-apple-system,BlinkMacSystemFont,system-ui,'Segoe UI',Roboto,sans-serif}
+body,button,input,select{font-family:var(--fb)}
+.top h1,.tier,.big,.tile .val,.sig .v,.sheet .shead h2,.login h1,.stats3 b,.zv b,.day .dt b,.btn,.card h3,.eyebrow,.flabel,.tabbar button,.seggrp button{font-family:var(--fd)}
+.exlist{max-height:210px;overflow-y:auto;margin-top:8px;border-radius:14px;border:1px solid rgba(255,255,255,.08);background:rgba(0,0,0,.18)}
+.exlist>button{display:block;width:100%;text-align:left;padding:11px 12px;border-bottom:1px solid rgba(255,255,255,.06);font-size:14px;color:var(--txt);min-height:44px}
+.chip.on{background:rgba(122,155,255,.28);border-color:rgba(122,155,255,.7);color:#fff}
