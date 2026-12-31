@@ -639,7 +639,7 @@ function eventsCard(i) {
   if (!up.length) return '';
   const dup = {}; up.forEach(e => { dup[e.date] = (dup[e.date] || 0) + 1; });
   return '<div class="card" style="--i:' + i + '"><h3>Races and records</h3>' + up.map(e => { const dd = dayDiff(e.date, today), wk = Math.floor(dd / 7);
-    return '<div style="display:grid;grid-template-columns:62px 1fr;gap:12px;align-items:start;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)"><div style="text-align:center;border-radius:14px;background:rgba(255,255,255,.06);padding:6px 0"><div class="dim" style="font-size:10.5px;letter-spacing:.08em;text-transform:uppercase">' + MN[+e.date.slice(5, 7) - 1] + '</div><div style="font-family:var(--fd);font-size:22px;font-weight:700;line-height:1.1">' + (+e.date.slice(8)) + '</div></div><div><div style="font-weight:700">' + esc(e.name) + (e.option ? ' <span class="dim">(option)</span>' : '') + '</div><div class="dim">' + (wk >= 1 ? wk + ' weeks' : dd + ' days') + ' to go' + (dup[e.date] > 1 ? ' · <span style="color:var(--warn)">same day as another event</span>' : '') + '</div><div class="muted" style="font-size:12.5px;margin-top:2px">' + esc(e.note || '') + '</div></div></div>'; }).join('') + '<div class="dim" style="margin-top:8px">Dates from the organisers and race listings. The Season planner will plan training blocks and tapers around these.</div></div>';
+    return '<div style="display:grid;grid-template-columns:62px 1fr;gap:12px;align-items:start;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)"><div style="text-align:center;border-radius:14px;background:rgba(255,255,255,.06);padding:6px 0"><div class="dim" style="font-size:10.5px;letter-spacing:.08em;text-transform:uppercase">' + MN[+e.date.slice(5, 7) - 1] + '</div><div style="font-family:var(--fd);font-size:22px;font-weight:700;line-height:1.1">' + (+e.date.slice(8)) + '</div></div><div><div style="font-weight:700">' + esc(e.name) + (e.option ? ' <span class="dim">(option)</span>' : '') + '</div><div class="dim">' + (wk >= 1 ? wk + ' weeks' : dd + ' days') + ' to go' + (dup[e.date] > 1 ? ' · <span style="color:var(--warn)">same day as another event</span>' : '') + '</div><div class="muted" style="font-size:12.5px;margin-top:2px">' + esc(e.note || '') + '</div></div></div>'; }).join('') + '<div class="dim" style="margin-top:8px">Dates from the organisers and race listings. The season plan builds its blocks and tapers around these.</div></div>';
 }
 
 /* ---------- personal records (all time) ---------- */
@@ -665,6 +665,98 @@ function sheetLift(name) {
     '<div class="card"><h3>History</h3><table class="tbl">' + rows.map(x => '<tr><td>' + fmtDate(x.day) + '</td><td>' + x.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ') + '</td></tr>').join('') + '</table></div></div>' };
 }
 
+
+/* ================= season plan and forecast ================= */
+// A draft plan built around your dates. Edit BLOCKS in config.js (or ask Claude) to change it.
+const BLOCKS = CFG.BLOCKS || [
+  { start: '2026-12-28', end: '2027-02-13', name: 'Strength build', color: '#7a9bff', focus: 'Heavy compound lifts toward the February records. Easy running keeps the 5 km base.', wk: { gym: '3–4', runs: '2', easy: '60–90', hard: '0–1', long: '45' }, rpe: 'RPE 8 to 9 on top sets', f: 1 },
+  { start: '2027-02-14', end: '2027-02-27', name: 'Peak and record day', color: '#b48cff', focus: 'Less volume, heavy singles, sleep first. Record attempts on 27 February.', wk: { gym: '3', runs: '1–2', easy: '40–60', hard: '0', long: '' }, rpe: 'RPE 9 to 10 on singles only', f: 0.7 },
+  { start: '2027-02-28', end: '2027-03-07', name: 'Reset week', color: '#5ad1c0', focus: 'Deload after the records. Easy runs, mobility, plan the cut.', wk: { gym: '2', runs: '2–3', easy: '90', hard: '0', long: '50' }, rpe: 'RPE 6 or less', f: 0.55 },
+  { start: '2027-03-08', end: '2027-04-24', name: 'Lean and 5 km speed', color: '#3ee6b8', focus: 'A gentle calorie deficit, two strength sessions to keep your lifts, intervals for the sub-20 5 km.', wk: { gym: '2', runs: '3–4', easy: '120–150', hard: '1–2', long: '60–70' }, rpe: 'RPE 8 on lifts, intervals at 5 km pace', f: 1 },
+  { start: '2027-04-25', end: '2027-06-13', name: 'Base and grip', color: '#9be15d', focus: 'More easy running, grip and pulling strength, carries and hangs.', wk: { gym: '2–3', runs: '4', easy: '150–200', hard: '1', long: '75–90' }, rpe: 'RPE 7 to 8', f: 1.05 },
+  { start: '2027-06-14', end: '2027-08-07', name: 'Obstacle race build', color: '#ffc24b', focus: 'Hills, intervals, carries and grip endurance. An optional half marathon time trial in mid July tests the sub-1:40.', wk: { gym: '2–3', runs: '4', easy: '150–200', hard: '2', long: '90–105' }, rpe: 'RPE 8', f: 1.1 },
+  { start: '2027-08-08', end: '2027-08-21', name: 'Taper for Tough Viking', color: '#ff9f5a', focus: 'About 40% less volume, keep a little intensity, rest your grip for two days before.', wk: { gym: '1–2', runs: '3', easy: '90', hard: '1', long: '60' }, rpe: 'RPE 7', f: 0.6 },
+  { start: '2027-08-22', end: '2027-09-11', name: 'Trail endurance', color: '#ff7a7a', focus: 'Long hilly runs building to about 25 km for Lidingöloppet.', wk: { gym: '1–2', runs: '4', easy: '200+', hard: '1', long: '120–150' }, rpe: 'RPE 7', f: 1.1 },
+  { start: '2027-09-12', end: '2027-09-25', name: 'Taper for Lidingöloppet', color: '#ff5c8a', focus: 'Shorter runs, fresh legs, practise race-day fuel.', wk: { gym: '1', runs: '3', easy: '100', hard: '1', long: '75' }, rpe: 'RPE 7', f: 0.6 },
+];
+const blockAt = iso => BLOCKS.find(b => iso >= b.start && iso <= b.end) || null;
+const nextBlock = iso => BLOCKS.find(b => b.start > iso) || null;
+function rangeOf(s) { const t = String(s || '').trim(); if (!t) return null; const m2 = t.match(/^(\d+)(?:\s*[–-]\s*(\d+))?(\+)?/); if (!m2) return null; const a = +m2[1]; return [a, m2[3] ? Infinity : m2[2] ? +m2[2] : a]; }
+function weekActuals(m) {
+  const ws = weekStart(todayISO()), runs = m.acts.filter(a => a.date >= ws && /run/.test(a.type || ''));
+  const gym = crewRows(m).filter(r => r.pi === ME() && r.date >= ws && r.cat.split(':')[0] === 'gym').length || ((m.lockin && m.lockin.entries) || []).filter(e => e.date >= ws && e.cat === 'gym').length;
+  return { gym, runs: runs.length, easy: Math.round(runs.reduce((t, a) => t + (a.zones[0] + a.zones[1]) / 60, 0)), hard: m.acts.filter(a => a.date >= ws && (a.zones[3] + a.zones[4]) >= 480).length, long: Math.round(Math.max(0, ...runs.map(a => (a.dur || 0) / 60))) };
+}
+function timelineHTML(today) {
+  const t0 = BLOCKS[0].start, t1 = BLOCKS[BLOCKS.length - 1].end, span = dayDiff(t1, t0) + 1, pos = d => clamp(dayDiff(d, t0) / span * 100, 0, 100);
+  let months = ''; for (let d = t0.slice(0, 8) + '01'; d <= t1; d = addDays(d.slice(0, 8) + '28', 4).slice(0, 8) + '01') if (d >= t0) months += '<span style="position:absolute;left:' + pos(d).toFixed(2) + '%;top:0;font-size:10px;color:var(--dim)">' + MN[+d.slice(5, 7) - 1].slice(0, 1) + '</span>';
+  const bars = BLOCKS.map(b => '<i title="' + esc(b.name) + '" style="position:absolute;left:' + pos(b.start).toFixed(2) + '%;width:' + Math.max(0.6, pos(addDays(b.end, 1)) - pos(b.start) - 0.4).toFixed(2) + '%;top:16px;height:16px;border-radius:5px;background:' + b.color + ';opacity:' + (b.end < today ? 0.35 : 1) + '"></i>').join('');
+  const evs = EVENTS.filter(e => e.date >= t0 && e.date <= t1).map(e => '<i title="' + esc(e.name) + '" style="position:absolute;left:calc(' + pos(e.date).toFixed(2) + '% - 5px);top:36px;width:10px;height:10px;transform:rotate(45deg);background:#fff;border-radius:2px;opacity:' + (e.option ? 0.5 : 1) + '"></i>').join('');
+  const now = today >= t0 && today <= t1 ? '<i style="position:absolute;left:' + pos(today).toFixed(2) + '%;top:12px;width:2px;height:24px;background:#fff;box-shadow:0 0 8px #fff"></i>' : '';
+  return '<div style="position:relative;height:52px;margin-top:8px">' + months + bars + evs + now + '</div>';
+}
+function seasonCard(i) {
+  const m = S.model, today = todayISO(), b = blockAt(today), nb = nextBlock(today);
+  if (!b && !nb) return '';
+  let h = '<div class="card" style="--i:' + i + '"><div class="row"><h3 style="margin:0">Season plan</h3><span class="dim">Dec to Sep · ◆ events</span></div>' + timelineHTML(today);
+  if (b) {
+    const left = dayDiff(b.end, today), act = weekActuals(m), rows = [['gym', 'Gym sessions', ''], ['runs', 'Runs', ''], ['easy', 'Easy running', ' min'], ['hard', 'Hard sessions', ''], ['long', 'Longest run', ' min']];
+    h += '<div style="margin-top:6px;padding:12px;border-radius:16px;background:' + b.color + '1f;border:1px solid ' + b.color + '55"><div class="row"><b style="font-family:var(--fd);font-size:18px">' + esc(b.name) + '</b><span class="dim">' + (left > 0 ? left + ' days left' : 'last day') + '</span></div><div class="muted" style="margin-top:4px">' + esc(b.focus) + '</div></div>';
+    h += '<div class="flabel" style="margin-top:12px">This week against the plan</div>' + rows.filter(r => b.wk[r[0]]).map(r => { const rg = rangeOf(b.wk[r[0]]), v = act[r[0]], ok = rg && v >= rg[0], over = rg && v > rg[1];
+      return '<div class="row" style="min-height:34px;border-bottom:1px solid rgba(255,255,255,.06)"><span style="font-size:13.5px">' + r[1] + '</span><span><b class="num" style="color:' + (over ? 'var(--warn)' : ok ? 'var(--good)' : 'var(--txt)') + '">' + v + r[2] + '</b><span class="dim"> / ' + b.wk[r[0]] + r[2] + '</span></span></div>'; }).join('') +
+      '<div class="dim" style="margin-top:8px">' + esc(b.rpe) + '. Gym counts come from Lock-in, runs and minutes from Garmin.</div>';
+  }
+  if (nb) h += '<div class="ins" style="margin-top:10px"><span style="width:10px;height:10px;border-radius:3px;background:' + nb.color + ';flex:0 0 10px;margin-top:5px"></span><div>Next: <b style="color:var(--txt)">' + esc(nb.name) + '</b> from ' + fmtDate(nb.start) + '. ' + esc(nb.focus) + '</div></div>';
+  return h + '<div class="dim" style="margin-top:8px">A draft plan around your dates. Tell Claude what to change and it will update the blocks.</div></div>';
+}
+// Fitness and fatigue: 42- and 7-day averages of daily load. Form = fitness minus fatigue.
+function loadHistory(m) {
+  const sess = (m.rpe && m.rpe.sessions) || [], used = new Set(sess.map(s => s.entry));
+  const ratios = sess.filter(s => isNum(s.entry.rpe) && s.act.dur > 600 && s.act.load > 0).map(s => s.act.load / (s.entry.rpe * s.act.dur / 60));
+  const ratio = ratios.length >= 3 ? medOf(ratios) : 0.55, L = {};
+  Object.keys(m.loadBy || {}).forEach(d => { L[d] = (L[d] || 0) + m.loadBy[d]; });
+  ((m.lockin && m.lockin.entries) || []).filter(e => !used.has(e) && e.date).forEach(e => { L[e.date] = (L[e.date] || 0) + (isNum(e.rpe) ? e.rpe : 6) * 55 * ratio; });
+  return { L, ratio };
+}
+function forecast(m) {
+  const today = todayISO(), { L } = loadHistory(m), first = m.days.length ? m.days[0].date : today, start = addDays(today, -90) > first ? addDays(today, -90) : first;
+  const k42 = 1 - Math.exp(-1 / 42), k7 = 1 - Math.exp(-1 / 7), pts = [];
+  let ctl = 0, atl = 0;
+  for (let d = start; d <= today; d = addDays(d, 1)) { const l = L[d] || 0; ctl += (l - ctl) * k42; atl += (l - atl) * k7; pts.push({ d, ctl, atl, tsb: ctl - atl, past: true }); }
+  const hist = Math.min(28, pts.length), base = pts.slice(-hist).reduce((t, p) => t + (L[p.d] || 0), 0) / Math.max(1, hist);
+  for (let k = 1; k <= 21; k++) { const d = addDays(today, k), b = blockAt(d), l = base * (b ? b.f : 1); ctl += (l - ctl) * k42; atl += (l - atl) * k7; pts.push({ d, ctl, atl, tsb: ctl - atl, past: false }); }
+  return { pts, days: dayDiff(today, first) + 1, base };
+}
+function formOn(m, date) {
+  const today = todayISO(); if (date <= today) return null;
+  const { L } = loadHistory(m), f = forecast(m), last = f.pts.filter(p => p.past).slice(-1)[0]; if (!last) return null;
+  let ctl = last.ctl, atl = last.atl; const k42 = 1 - Math.exp(-1 / 42), k7 = 1 - Math.exp(-1 / 7);
+  for (let d = addDays(today, 1); d <= date; d = addDays(d, 1)) { const b = blockAt(d), l = f.base * (b ? b.f : 1); ctl += (l - ctl) * k42; atl += (l - atl) * k7; }
+  return ctl - atl;
+}
+function forecastCard(i) {
+  const m = S.model, f = forecast(m), pts = f.pts.slice(-49), today = todayISO();
+  if (pts.length < 3) return '';
+  const W = 340, H = 170, pl = 6, pr = 6, pt = 10, pb = 22, all = pts.flatMap(p => [p.ctl, p.atl, p.tsb]), lo = Math.min(-5, ...all), hi = Math.max(10, ...all);
+  const x = k => pl + k / (pts.length - 1) * (W - pl - pr), y = v => pt + (hi - v) / (hi - lo) * (H - pt - pb), ti = pts.findIndex(p => !p.past) - 1;
+  const path = key => pts.map((p, k) => (k ? 'L' : 'M') + x(k).toFixed(1) + ' ' + y(p[key]).toFixed(1)).join(' ');
+  const pastPath = key => pts.slice(0, ti + 1).map((p, k) => (k ? 'L' : 'M') + x(k).toFixed(1) + ' ' + y(p[key]).toFixed(1)).join(' ');
+  let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Fitness, fatigue and form: past 4 weeks and the next 3 weeks">';
+  s += '<rect x="' + pl + '" y="' + y(20).toFixed(1) + '" width="' + (W - pl - pr) + '" height="' + Math.max(0, y(5) - y(20)).toFixed(1) + '" fill="rgba(62,230,184,.10)"/>';
+  s += '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + y(0).toFixed(1) + '" y2="' + y(0).toFixed(1) + '" stroke="rgba(255,255,255,.15)"/>';
+  if (ti > 0) s += '<rect x="' + x(ti).toFixed(1) + '" y="' + pt + '" width="' + (W - pr - x(ti)).toFixed(1) + '" height="' + (H - pt - pb) + '" fill="rgba(255,255,255,.03)"/><line x1="' + x(ti).toFixed(1) + '" x2="' + x(ti).toFixed(1) + '" y1="' + pt + '" y2="' + (H - pb) + '" stroke="rgba(255,255,255,.5)" stroke-dasharray="3 4"/><text class="ax" x="' + (x(ti) + 4).toFixed(1) + '" y="' + (pt + 9) + '">Today</text>';
+  [['ctl', '#7a9bff'], ['atl', '#ff7aa8'], ['tsb', '#3ee6b8']].forEach(c => { s += '<path d="' + path(c[0]) + '" fill="none" stroke="' + c[1] + '" stroke-width="2" stroke-dasharray="5 5" opacity=".7"/><path d="' + pastPath(c[0]) + '" fill="none" stroke="' + c[1] + '" stroke-width="2.4" stroke-linejoin="round"/>'; });
+  EVENTS.forEach(e => { const k = pts.findIndex(p => p.d === e.date); if (k >= 0) s += '<rect x="' + (x(k) - 4).toFixed(1) + '" y="' + (H - pb + 4) + '" width="8" height="8" transform="rotate(45 ' + x(k).toFixed(1) + ' ' + (H - pb + 8) + ')" fill="#fff"/>'; });
+  s += '<text class="ax" x="' + pl + '" y="' + (H - 4) + '">' + fmtDay(pts[0].d) + '</text><text class="ax" x="' + (W - pr) + '" y="' + (H - 4) + '" text-anchor="end">' + fmtDay(pts[pts.length - 1].d) + '</text></svg>';
+  const now = f.pts.filter(p => p.past).slice(-1)[0], nxt = EVENTS.filter(e => e.date > today && !e.option).sort((a, b) => (a.date < b.date ? -1 : 1))[0], fo = nxt && formOn(m, nxt.date) != null ? Math.round(formOn(m, nxt.date)) : null;
+  const word = v => (v > 20 ? 'very fresh, maybe detrained' : v >= 5 ? 'fresh' : v >= -10 ? 'productive' : v >= -25 ? 'loaded' : 'overloaded');
+  let h = '<div class="card" style="--i:' + i + '"><div class="row"><h3 style="margin:0">Forecast</h3><span class="dim">Dashed: if you follow the plan</span></div><div class="stats3" style="margin-top:10px"><div><b style="color:#7a9bff">' + Math.round(now.ctl) + '</b><span>Fitness</span></div><div><b style="color:#ff7aa8">' + Math.round(now.atl) + '</b><span>Fatigue</span></div><div><b style="color:#3ee6b8">' + (now.tsb > 0 ? '+' : '') + Math.round(now.tsb) + '</b><span>Form</span></div></div><div style="margin-top:8px">' + s + '</div>';
+  h += '<div class="legend"><span><i style="background:#7a9bff"></i>Fitness (6 weeks)</span><span><i style="background:#ff7aa8"></i>Fatigue (1 week)</span><span><i style="background:#3ee6b8"></i>Form</span></div>';
+  h += '<div class="ins"><span>📈</span><div>Form now is <b style="color:var(--txt)">' + word(now.tsb) + '</b>.' + (nxt && fo != null ? ' Following the plan, form on ' + esc(nxt.name) + ' (' + fmtDate(nxt.date) + ') lands around <b style="color:var(--txt)">' + (fo > 0 ? '+' : '') + Math.round(fo) + '</b>, ' + word(fo) + (fo < 5 ? '. Cut more load in the final 10 days to arrive fresh.' : '. That is the zone you want for a test or race.') : '') + '</div></div>';
+  if (f.days < 42) h += '<div class="dim" style="margin-top:8px">Fitness needs about 6 weeks of data to mean much. You have ' + f.days + ' days, so read it as a direction for now.</div>';
+  return h + '<div class="dim" style="margin-top:8px">Load is your heart rate load from Garmin, plus Lock-in sessions without a watch recording (RPE × minutes, scaled to the same units). The forecast repeats your recent average load, adjusted for each block: tapers and deloads cut it.</div></div>';
+}
+
 /* ---------- export for Claude (no AI calls: you paste the file into a chat) ---------- */
 const GOALS = CFG.GOALS || ['Half marathon under 1:40 (time goal, no race booked yet)', '5 km under 20:00', 'Tough Viking Stockholm 15 km on 21 August (ticket booked)', 'Lidingöloppet', 'February strength records: deadlift 250 kg, bench press 120 kg, overhead press 80 kg, all-out maxes on the other lifts', 'After February: leaner, more grip strength and mobility, summer shape'];
 function exportMarkdown() {
@@ -682,6 +774,9 @@ function exportMarkdown() {
     L.push('- ' + a.date + ' · ' + actLabel(a) + ' · ' + Math.round((a.dur || 0) / 60) + ' min' + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + ' · avg HR ' + f(a.avgHr) + ', max ' + f(a.maxHr) + ' · zones ' + a.zones.map(z => Math.round(z / 60)).join('/') + ' min · load ' + a.load + (rs ? ' · RPE ' + rs.entry.rpe : '') + (h && h.best && h.best['1200'] ? ' · best 20 min HR ' + Math.round(h.best['1200']) : '')); });
   if ((m.tlog || []).length) { L.push('', '## Lift log', ''); m.tlog.slice(-40).forEach(t => { const lifts = t.exercises.filter(e => e.kind !== 'stretch'), str = t.exercises.filter(e => e.kind === 'stretch'); L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + lifts.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; ') + (str.length ? (lifts.length ? '; ' : '') + 'stretches: ' + str.map(e => e.name).join(', ') : '')); }); }
   if ((m.body || []).length) { L.push('', '## Body measurements', ''); m.body.slice(-20).forEach(r => L.push('- ' + r.day + ': ' + [isNum(r.weight_kg) ? r.weight_kg + ' kg' : '', isNum(r.bodyfat_pct) ? r.bodyfat_pct + '% fat' : ''].filter(Boolean).concat(Object.keys(r.c || {}).map(k => k + ' ' + r.c[k] + ' cm')).join(', '))); }
+  const blk = blockAt(todayISO()), fc = forecast(m), fl = fc.pts.filter(p => p.past).slice(-1)[0];
+  L.push('', '## Season plan', ...BLOCKS.map(b => '- ' + b.start + ' to ' + b.end + ': ' + b.name + ' (gym ' + b.wk.gym + ', runs ' + b.wk.runs + ', easy ' + b.wk.easy + ' min, hard ' + b.wk.hard + (b.wk.long ? ', long run ' + b.wk.long + ' min' : '') + '). ' + b.focus), '- Current block: ' + (blk ? blk.name : 'none'));
+  if (fl) L.push('', '## Fitness and fatigue', '- Fitness ' + Math.round(fl.ctl) + ', fatigue ' + Math.round(fl.atl) + ', form ' + Math.round(fl.tsb) + ' (from ' + fc.days + ' days of data; 42-day and 7-day averages of daily load)');
   L.push('', '## Capabilities', ...capScores(m).map(x => '- ' + x.k + ': ' + (isNum(x.s) ? x.s + '/100' : 'not scored') + ' (' + x.raw + ')'));
   const ms = muscleState(m); L.push('', '## Muscle readiness now', '- ' + Object.keys(MUSCLES).map(x => MUSCLES[x] + ' ' + levelWord(ms[x].level).toLowerCase() + (ms[x].hours ? ' (' + ms[x].hours + ' h)' : '')).join(', '));
   if (m.crew && m.crew.state === 'ok') { const c = crewStats(m, seasonOf(todayISO())); L.push('', '## Crew (' + seasonName(c.n) + ')', '- Rank ' + c.rank + ' of ' + PEOPLE.length + ', ' + c.me.sessions + ' sessions, ' + c.me.last7 + ' of the last 7 days trained'); }
@@ -1761,10 +1856,13 @@ function phaseCheck(m, ph) {
 }
 function viewPlan() {
   const m = S.model, ev = S.ev, pw = planWeek(m, ev), ph = phaseInfo(todayISO()), cap = ev.tier ? CAP[ev.tier] : ['Unknown', 'Your verdict is still calibrating.'], bb = ev.day;
-  let h = header('Plan', seasonName(seasonOf(todayISO())) + ' · ' + ph.p.name + (ph.p.id === 'strength' ? ' · ' + ph.daysLeft + ' days left' : '')) + '<div class="stack">';
+  const blk = blockAt(todayISO());
+  let h = header('Plan', seasonName(seasonOf(todayISO())) + ' · ' + (blk ? blk.name + ' · ' + dayDiff(blk.end, todayISO()) + ' days left' : ph.p.name)) + '<div class="stack">';
   h += '<div class="card" style="--i:1"><div class="row"><div class="eyebrow">Capacity today</div><span class="chip" style="padding:4px 10px">' + (ev.tier ? TIERS[ev.tier].name : 'Learning') + '</span></div><div class="big" style="margin:8px 0 4px">' + cap[0] + '</div><div class="muted">' + cap[1] + '</div><div class="stats3"><div><b>' + (isNum(bb.bbNow) && bb.date === todayISO() ? Math.round(bb.bbNow) : '–') + '</b><span>Battery now</span></div><div><b>' + (isNum(bb.bbMax) ? Math.round(bb.bbMax) : '–') + '</b><span>Peak</span></div><div><b>' + pw.wk.done + '</b><span>Load this week</span></div></div>' +
     '<div class="muted" style="margin-top:10px">' + (pw.wk.target ? 'Typical week ' + pw.wk.target + '. ' + (pw.pace == null ? '' : pw.pace > 1.3 ? 'You are ahead of your usual pace.' : pw.pace < 0.6 ? 'You are behind your usual pace, so there is room for a quality session.' : 'You are on your usual pace.') : 'Your typical week appears after about two full weeks of training.') + '</div></div>';
   h += '<div class="card" style="--i:2"><h3>This week</h3>' + pw.days.map(d => dayRow(d)).join('') + '</div>';
+  h += seasonCard(2.3);
+  h += forecastCard(2.4);
   h += eventsCard(2.5);
   const tot = Math.max(pw.doneS + pw.planned, pw.typS || 0, 1);
   h += '<div class="card" style="--i:3"><h3>RPE load budget</h3><div class="row" style="align-items:baseline"><div class="big num">' + (pw.doneS + pw.planned) + '</div><div class="muted">' + (pw.typS ? 'typical ' + Math.round(pw.typS) : 'typical week unlocks later') + '</div></div><div class="bar"><i style="width:' + clamp((pw.doneS + pw.planned) / tot * 100, 3, 100) + '%"></i></div><div class="muted">Done ' + pw.doneS + ' (RPE times minutes, from sessions you logged) plus ' + pw.planned + ' planned. This is a rough guide: lifting load counts only when your logged RPE matches a watch session.</div></div>';
