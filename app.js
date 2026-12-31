@@ -21,6 +21,18 @@ const RULES = {
   spike: 1.5,          // this week's load vs typical week
 };
 
+/* ---------- heart rate zone definitions (override numbers in config.js) ---------- */
+const MAXHR = CFG.MAX_HR || 194, RESTHR = CFG.REST_HR || 54, LTHR = CFG.LTHR || 180;
+const ZSETS = [
+  { id: 'reserve', short: 'Reserve', name: 'Heart rate reserve', note: 'rest ' + RESTHR + ', max ' + MAXHR, bounds: [0.6, 0.7, 0.8, 0.9].map(p => Math.round(RESTHR + p * (MAXHR - RESTHR))) },
+  { id: 'threshold', short: 'Threshold', name: 'Threshold based', note: 'LTHR ' + LTHR + ' (estimate)', bounds: [0.85, 0.9, 0.95, 1.0].map(p => Math.round(LTHR * p)) },
+  { id: 'garmin_run', short: 'Garmin run', name: 'Garmin running zones', note: 'percent of max HR', bounds: CFG.GARMIN_RUN_BOUNDS || [116, 136, 155, 175] },
+  { id: 'garmin', short: 'As recorded', name: 'Garmin as recorded', note: 'each sport as your watch set it', bounds: null },
+];
+const zsel = () => ZSETS.find(z => z.id === (store.get('zoneset') || CFG.ZONE_DEFAULT || 'reserve')) || ZSETS[0];
+const curBounds = () => zsel().bounds;
+const zoneRange = (i, B) => (i === 0 ? 'under ' + B[0] : i === 4 ? B[3] + '+' : B[i - 1] + '–' + (B[i] - 1)) + ' bpm';
+
 /* ================= tiny helpers ================= */
 const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
@@ -96,13 +108,18 @@ async function rest(path) {
 }
 async function loadLive() {
   const since = addDays(todayISO(), -75);
-  const [daily, acts, lock] = await Promise.all([
+  const [daily, acts, lock, hrRows, bodyRows] = await Promise.all([
     rest('raw_daily?select=day,endpoint,seq,payload&day=gte.' + since + '&order=day.asc&limit=1000'),
     rest('raw_activities?select=payload&start_local=gte.' + since + 'T00:00:00&order=start_local.desc&limit=300'),
     loadLockin().catch(e => ({ state: 'err', msg: e.message })),
+    rest('hr_sessions?select=activity_id,n_hr,mean_hr,max_hr,max_30s,best,hist&start_local=gte.' + since + 'T00:00:00&limit=500').catch(() => []),
+    rest('body_metrics?select=*&order=day.asc&limit=500').catch(() => []),
   ]);
   const m = buildModel(daily, acts.map(a => a.payload));
   m.lockin = lock;
+  m.body = bodyRows || [];
+  m.hr = {};
+  hrRows.forEach(r => { if (r.n_hr > 0) m.hr[r.activity_id] = { hist: r.hist || {}, best: r.best || {}, mean: r.mean_hr, max: r.max_hr, max30: r.max_30s, n: r.n_hr }; });
   return m;
 }
 
@@ -204,6 +221,18 @@ function linreg(pts) {
   pts.forEach(p => { sxx += (p.x - mx) * (p.x - mx); sxy += (p.x - mx) * (p.y - my); syy += (p.y - my) * (p.y - my); });
   if (sxx < 0.5) return null;
   const b = sxy / sxx; return { a: my - b * mx, b, r: syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0, n };
+}
+function edwards(z) { return z.reduce((t, sec, i) => t + sec / 60 * (i + 1), 0); }
+function zonesFromHist(hist, b) { const z = [0, 0, 0, 0, 0]; for (const k in hist) { const v = +k; z[(v >= b[0]) + (v >= b[1]) + (v >= b[2]) + (v >= b[3])] += hist[k]; } return z; }
+function applyZones(m) {
+  const set = zsel(); m.loadBy = {}; let nHr = 0;
+  m.acts.forEach(a => {
+    if (!a.zonesG) a.zonesG = a.zones.slice();
+    const h = m.hr && m.hr[a.id];
+    if (set.bounds && h && h.hist) { a.zones = zonesFromHist(h.hist, set.bounds); a.zsrc = 'hr'; nHr++; } else { a.zones = a.zonesG.slice(); a.zsrc = 'garmin'; }
+    a.load = Math.round(edwards(a.zones)); m.loadBy[a.date] = (m.loadBy[a.date] || 0) + a.load;
+  });
+  m.zinfo = { set: set.id, nHr, n: m.acts.length };
 }
 function enrich(m) {
   m.rpe = { sessions: [], unmatched: 0, loose: 0, reg: null };
@@ -327,7 +356,7 @@ function buildModel(rows, actPayloads) {
   days.forEach((d, i) => { if (i < days.length - 4) delete d.bbSeries; });
   const acts = (actPayloads || []).filter(p => p && p.activityId).map(parseActivity).sort((a, b) => (a.start < b.start ? 1 : -1));
   const loadBy = {}; acts.forEach(a => { loadBy[a.date] = (loadBy[a.date] || 0) + a.load; });
-  return { days, acts, loadBy, built: Date.now() };
+  return { days, acts, loadBy, body: [], built: Date.now() };
 }
 
 /* ================= signals, baselines, verdict ================= */
@@ -484,6 +513,18 @@ function demoModel(tier) {
   entries.push({ date: addDays(today, -3), cat: 'gym', runType: '', rpe: 6 });
   const mm = buildModel(rows, acts);
   mm.lockin = { state: 'ok', table: 'demo', cols: {}, entries };
+  mm.body = [];
+  for (let w = 9; w >= 0; w--) { const dd = addDays(today, -7 * w), t = 9 - w; mm.body.push({ day: dd, weight_kg: +(81.6 + t * 0.15 + g() * 0.15).toFixed(1), bodyfat_pct: +(14.6 + t * 0.03 + g() * 0.2).toFixed(1), height_cm: 181, c: { neck: 38, shoulders: +(121 + t * 0.1).toFixed(1), chest: +(100 + t * 0.2).toFixed(1), waist: +(82 + t * 0.05 + g() * 0.2).toFixed(1), hips: 98, bicepL: +(35.6 + t * 0.08).toFixed(1), bicepR: +(36 + t * 0.08).toFixed(1), thighL: +(58 + t * 0.12).toFixed(1), thighR: +(58.4 + t * 0.12).toFixed(1), calfL: 38, calfR: 38.2 }, source: 'manual' }); }
+  mm.hr = {};
+  const GR = [[97, 115], [116, 135], [136, 154], [155, 174], [175, 194]];
+  acts.forEach(p => {
+    const hist = {}; let tot = 0, wsum = 0, mx = 0;
+    for (let i = 0; i < 5; i++) { const sec = p['hrTimeInZone_' + (i + 1)] || 0; if (!sec) continue; const lo = GR[i][0], hi = GR[i][1], span = hi - lo + 1; for (let v = lo; v <= hi; v++) hist[v] = (hist[v] || 0) + sec / span; tot += sec; wsum += sec * (lo + hi) / 2; mx = Math.max(mx, i === 4 ? 188 : hi); }
+    Object.keys(hist).forEach(k => { hist[k] = Math.round(hist[k]); });
+    const top = n => { const ks = Object.keys(hist).map(Number).sort((x, y) => y - x); let need = n, sum = 0; for (const k of ks) { const t = Math.min(hist[k], need); sum += t * k; need -= t; if (need <= 0) break; } return need > 0 ? null : sum / n; };
+    const best = {}; [30, 60, 300, 600, 1200, 1800].forEach(n => { const v = top(n); if (v) best[String(n)] = +v.toFixed(1); });
+    mm.hr[p.activityId] = { hist, best, mean: wsum / tot, max: Math.max(mx, Math.round(best['30'] || 0)), max30: best['30'], n: tot };
+  });
   return mm;
 }
 
@@ -632,21 +673,22 @@ function prescribe(ev, m) {
   why.push('Z4–5 this week: ' + fmtZ(wkHi) + (typical != null ? ' (typical ' + fmtZ(typical) + ')' : ''));
   if (zs.week[4] > 0) why.push('Z5 this week: ' + fmtZ(zs.week[4]));
   const target = clamp(Math.round((zs.medHard != null ? zs.medHard : 720) / 60), 8, 24), n = clamp(Math.round(target / 4), 2, 6);
+  const B = curBounds();
   const lift = 'Lifting instead? Heart rate understates strength work, so cap it at RPE 7 today.';
   let r;
-  if (tier === 'recover') r = { ico: '🛌', head: 'Rest day', short: 'Nothing above Zone 1 today.', lines: ['Rest, or a walk and mobility with heart rate in Z1.', 'Be asleep by your planned bedtime.'] };
-  else if (tier === 'ease') r = { ico: '🌿', head: 'Easy aerobic', short: 'Stay in Z1–Z2 for 30–45 min.', lines: ['Keep the whole session in Z1 to Z2. If your watch reaches Z3, slow down.', 'Target 30 to 45 minutes.', 'Skip intervals and heavy lifting today.'] };
-  else if (tier === 'push' && (dsh == null || dsh >= 2) && !(typical != null && wkHi >= typical * 1.1)) r = { ico: '🔥', head: 'Intensity session', short: n + '×4 min in Z4–5 (' + n * 4 + ' min).', lines: ['10 to 15 min warm-up in Z1 to Z2.', n + ' intervals of 4 min in Z4 to Z5, with 3 min easy between. That is about ' + n * 4 + ' min at Z4–5.', 'Cool down 10 min in Z1 to Z2.', 'Stop early if you cannot hold Z4 in the last interval.', lift] };
-  else if (tier === 'push') r = { ico: '🎯', head: 'Aerobic quality', short: dsh != null && dsh <= 1 ? 'Hard work is recent. Keep Z4–5 under 5 min.' : 'Z4–5 already at ' + fmtZ(wkHi) + '. Hold intensity.', lines: ['45 to 75 min mostly in Z2, up to 10 min in Z3.', 'Keep Z4–5 under 5 minutes.', lift] };
-  else r = { ico: tier ? '🎯' : '📡', head: tier ? 'Aerobic session' : 'Train by feel', short: '45–75 min mostly in Z2.', lines: ['Mostly Z2. Up to 10 min in Z3 is fine.', 'Keep Z4–5 under 3 minutes today.', lift].concat(tier ? [] : ['Your recovery verdict switches on after ' + RULES.minLive + ' days of data.']) };
+  if (tier === 'recover') r = { ico: '🛌', head: 'Rest day', short: 'Nothing above Zone 1 today.', lines: ['Rest, or a walk and mobility with heart rate in Z1' + (B ? ' (under ' + B[0] + ' bpm).' : '.'), 'Be asleep by your planned bedtime.'] };
+  else if (tier === 'ease') r = { ico: '🌿', head: 'Easy aerobic', short: 'Stay in Z1–Z2 for 30–45 min.', lines: [B ? 'Keep the whole session below ' + B[1] + ' bpm (Z1 to Z2). If you cross it, slow down.' : 'Keep the whole session in Z1 to Z2. If your watch reaches Z3, slow down.', 'Target 30 to 45 minutes.', 'Skip intervals and heavy lifting today.'] };
+  else if (tier === 'push' && (dsh == null || dsh >= 2) && !(typical != null && wkHi >= typical * 1.1)) r = { ico: '🔥', head: 'Intensity session', short: n + '×4 min in Z4–5 (' + n * 4 + ' min).', lines: ['10 to 15 min warm-up in Z1 to Z2.', n + ' intervals of 4 min in Z4 to Z5' + (B ? ' (' + B[2] + '+ bpm)' : '') + ', with 3 min easy between. That is about ' + n * 4 + ' min at Z4–5.', 'Cool down 10 min in Z1 to Z2.', 'Stop early if you cannot hold Z4 in the last interval.', lift] };
+  else if (tier === 'push') r = { ico: '🎯', head: 'Aerobic quality', short: dsh != null && dsh <= 1 ? 'Hard work is recent. Keep Z4–5 under 5 min.' : 'Z4–5 already at ' + fmtZ(wkHi) + '. Hold intensity.', lines: ['45 to 75 min mostly in Z2' + (B ? ' (' + B[0] + '–' + (B[1] - 1) + ' bpm)' : '') + ', up to 10 min in Z3.', 'Keep Z4–5 under 5 minutes' + (B ? ' (' + B[2] + '+ bpm)' : '') + '.', lift] };
+  else r = { ico: tier ? '🎯' : '📡', head: tier ? 'Aerobic session' : 'Train by feel', short: '45–75 min mostly in Z2.', lines: ['Mostly Z2' + (B ? ' (' + B[0] + '–' + (B[1] - 1) + ' bpm)' : '') + '. Up to 10 min in Z3 is fine.', 'Keep Z4–5 under 3 minutes today' + (B ? ' (' + B[2] + '+ bpm)' : '') + '.', lift].concat(tier ? [] : ['Your recovery verdict switches on after ' + RULES.minLive + ' days of data.']) };
   r.why = why; r.zs = zs; r.tier = tier; return r;
 }
 function zoneMini(z) {
   return '<div class="zgrid">' + z.map((v, i) => '<div' + (i === 4 && v > 0 ? ' class="z5"' : '') + '><b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b> <span class="num">' + fmtZ(v) + '</span></div>').join('') + '</div>';
 }
 function zoneRows(z) {
-  const t = sumZ(z) || 1, mx = Math.max(...z, 1);
-  return '<div class="zrows">' + [4, 3, 2, 1, 0].map(i => '<div class="zr"><b class="zl" style="background:' + ZC[i] + '22;color:' + ZC[i] + '">Z' + (i + 1) + '</b><div class="zn">' + ZNAME[i] + ' <i class="zp">' + ZPCT[i] + ' max HR</i></div><div class="zb"><i style="width:' + (z[i] / mx * 100).toFixed(1) + '%;background:' + ZC[i] + ';box-shadow:0 0 10px ' + ZC[i] + '88"></i></div><div class="zv num"><b>' + fmtZ(z[i]) + '</b> <i>' + Math.round(z[i] / t * 100) + '%</i></div></div>').join('') + '</div>';
+  const t = sumZ(z) || 1, mx = Math.max(...z, 1), B = curBounds(), sub = i => (B ? zoneRange(i, B) : ZPCT[i] + ' max HR');
+  return '<div class="zrows">' + [4, 3, 2, 1, 0].map(i => '<div class="zr"><b class="zl" style="background:' + ZC[i] + '22;color:' + ZC[i] + '">Z' + (i + 1) + '</b><div class="zn">' + ZNAME[i] + ' <i class="zp">' + sub(i) + '</i></div><div class="zb"><i style="width:' + (z[i] / mx * 100).toFixed(1) + '%;background:' + ZC[i] + ';box-shadow:0 0 10px ' + ZC[i] + '88"></i></div><div class="zv num"><b>' + fmtZ(z[i]) + '</b> <i>' + Math.round(z[i] / t * 100) + '%</i></div></div>').join('') + '</div>';
 }
 function zoneChart(weeks) {
   const w = 340, h = 180, L = 4, R = 4, T = 10, B = 22, n = weeks.length, cid = ++UID;
@@ -673,8 +715,30 @@ function zonesFull() {
   let h = '<div class="card" style="--i:1"><h3>Last 4 weeks · endurance</h3>' + zoneRows(zs.d28) + '</div>';
   h += '<div class="card" style="--i:2"><h3>Minutes per week</h3>' + zoneChart(zs.weeks) + '<div class="muted" style="margin-top:8px">Run, ride, swim and walk sessions. Gym sessions are left out because heart rate understates lifting effort' + (zs.strengthWeek ? ' (' + fmtDur(zs.strengthWeek) + ' of strength this week)' : '') + '.</div></div>';
   h += '<div class="card" style="--i:3"><h3>What your mix says</h3>' + ins.map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>';
-  h += '<div class="card why" style="--i:4"><h3>The zones</h3>' + ZNAME.map((nme, i) => '<b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b> ' + nme + ' · ' + ZPCT[i] + ' of max HR').join('<br>') + '<br><br>These are Garmin\'s default zone bands. If you set custom zones on your watch, the percentages differ but the minutes shown are still your watch\'s own zones.</div>';
+  h += zonesInfoCard();
   return h;
+}
+function calib(m) {
+  const o = { n: 0, max1: 0, max30: 0, b: {}, d: {} };
+  Object.keys(m.hr || {}).forEach(id => {
+    const a = m.acts.find(x => String(x.id) === String(id)); if (!a || isStrength(a)) return;
+    const h = m.hr[id]; o.n++; o.max1 = Math.max(o.max1, h.max || 0); o.max30 = Math.max(o.max30, h.max30 || 0);
+    ['300', '600', '1200', '1800', '3600'].forEach(k => { if (h.best && h.best[k] && h.best[k] > (o.b[k] || 0)) { o.b[k] = h.best[k]; o.d[k] = a.date; } });
+  });
+  return o;
+}
+function calibCard() {
+  const c = calib(S.model), f = v => (v ? Math.round(v) : '–');
+  if (!c.n) return '<div class="card why" style="--i:1.6"><h3>Zone calibration</h3>Per-second heart rate has not arrived yet. It appears after the updated pipeline has processed your sessions.</div>';
+  let h = '<div class="card" style="--i:1.6"><h3>Zone calibration · ' + c.n + ' sessions</h3><div class="stats3"><div><b>' + f(c.max30) + '</b><span>Max 30 s</span></div><div><b>' + f(c.b['300']) + '</b><span>Best 5 min</span></div><div><b>' + f(c.b['1200']) + '</b><span>Best 20 min</span></div></div>';
+  h += '<div class="ins"><span>🫀</span><div>Highest single reading ' + c.max1 + ' bpm, against a configured max of ' + MAXHR + '. Wrist sensors can spike, so a clean maximal effort is the real test.</div></div>';
+  if (c.b['1200']) h += '<div class="ins"><span>🎯</span><div>If your best 20 minutes (' + f(c.b['1200']) + ' bpm on ' + fmtDate(c.d['1200']) + ') was an all-out effort, threshold is about <b>' + Math.round(c.b['1200'] - 5) + ' to ' + Math.round(c.b['1200']) + ' bpm</b>. Zones currently assume ' + LTHR + '.</div></div>';
+  return h + '<div class="ins"><span>⚙️</span><div>Active definition: <b>' + esc(zsel().name) + '</b>. Change it in Settings.</div></div></div>';
+}
+function zonesInfoCard() {
+  const set = zsel(), B = set.bounds, zi = S.model.zinfo || { nHr: 0, n: 0 };
+  const rows = ZNAME.map((nme, i) => '<b style="color:' + ZC[i] + '">Z' + (i + 1) + '</b> ' + nme + ' · ' + (B ? zoneRange(i, B) : ZPCT[i] + ' of max HR')).join('<br>');
+  return '<div class="card why" style="--i:4"><h3>The zones</h3><b>' + esc(set.name) + '</b> · ' + esc(set.note) + '<br><br>' + rows + '<br><br>' + (B ? 'Minutes come from your per-second heart rate for ' + zi.nHr + ' of ' + zi.n + ' sessions' + (zi.nHr < zi.n ? ' (the rest use Garmin zones until the pipeline has processed them)' : '') + '. Change the definition in Settings.' : 'These are the zones your watch recorded, which differ by sport.') + '</div>';
 }
 function sheetZones() { return { title: 'Intensity', html: '<div class="stack">' + zonesFull() + '</div>' }; }
 function sheetRx() {
@@ -694,7 +758,7 @@ function sheetAct(id) {
   else if (z[2] / t >= 0.4) kind = 'Gray-zone session: ' + Math.round(z[2] / t * 100) + '% in Z3. Too hard to count as easy, too easy to count as a hard day.';
   else kind = 'Mixed session: ' + Math.round((z[0] + z[1]) / t * 100) + '% easy, ' + Math.round(z[2] / t * 100) + '% in Z3, ' + Math.round(hi / t * 100) + '% in Z4–5.';
   return { title: actLabel(a), html: '<div class="stack"><div class="card" style="--i:0"><div class="t" style="display:flex;gap:12px;align-items:center"><div class="em" style="width:46px;height:46px;border-radius:15px;display:grid;place-items:center;font-size:23px;background:rgba(122,124,255,.2)">' + (ACT_EMOJI[a.type] || '⚡') + '</div><div><b style="font-size:17px">' + esc(actLabel(a)) + '</b><div class="dim">' + fmtDate(a.date) + '</div></div></div><div class="stats3"><div><b>' + fmtDur(a.dur) + '</b><span>Time</span></div><div><b>' + (a.avgHr ? Math.round(a.avgHr) : '–') + '</b><span>Avg HR</span></div><div><b>' + (a.maxHr ? Math.round(a.maxHr) : '–') + '</b><span>Max HR</span></div></div></div>' +
-    '<div class="card" style="--i:1"><h3>Time in zones</h3>' + zoneStrip(z) + '<div style="height:12px"></div>' + zoneRows(z) + '<div class="muted" style="margin-top:12px">' + esc(kind) + '</div></div>' +
+    '<div class="card" style="--i:1"><h3>Time in zones</h3>' + zoneStrip(z) + '<div style="height:12px"></div>' + zoneRows(z) + '<div class="muted" style="margin-top:12px">' + esc(kind) + '</div><div class="dim" style="margin-top:8px">' + (a.zsrc === 'hr' ? 'Zones from per-second heart rate · ' + esc(zsel().name) : 'Zones as recorded by your watch') + '</div></div>' +
     '<div class="card" style="--i:2"><div class="stats3"><div><b>' + a.load + '</b><span>HR load</span></div><div><b>' + (rs ? rs.entry.rpe : '–') + '</b><span>RPE</span></div><div><b>' + (rs ? rs.srpe : '–') + '</b><span>RPE load</span></div></div>' + (ft ? '<div style="margin-top:10px"><span class="delta ' + ft.cls + '">' + ft.text + '</span></div>' : '') + (!rs ? '<div class="muted" style="margin-top:10px">No RPE matched to this session.</div>' : '') + '</div></div>' };
 }
 
@@ -721,6 +785,7 @@ const ICON = {
   today: IC('<path d="M3 12h4l2-6 4 12 2-6h6"/>'),
   heart: IC('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>'),
   moon: IC('<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/>'),
+  plan: IC('<rect x="3.5" y="5" width="17" height="15" rx="3"/><path d="M8 3v4M16 3v4M3.5 10h17"/>'),
   bolt: IC('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
   refresh: IC('<path d="M20 11a8 8 0 0 0-14.5-3.5M4 4v4h4M4 13a8 8 0 0 0 14.5 3.5M20 20v-4h-4"/>'),
   gear: IC('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>'),
@@ -735,7 +800,7 @@ const S = { mode: 'login', tab: 'today', model: null, ev: null, plan: null, i: 0
 const root = $('#app');
 
 function setModel(m, source) {
-  S.model = m; S.source = source; enrich(m);
+  S.model = m; S.source = source; applyZones(m); enrich(m);
   if (m.days.length) { S.i = readinessIndex(m); S.ev = evaluate(m, S.i); S.plan = makePlan(m, S.i, S.ev); } else { S.ev = null; S.plan = null; }
   if (S.mode === 'app') renderView(); else mountApp();
 }
@@ -744,7 +809,7 @@ function toast(t) { const el = $('.toast'); if (!el) return; el.textContent = t;
 function mountApp() {
   S.mode = 'app';
   root.innerHTML = '<div class="ptr">Pull to refresh</div><div class="scroll" id="scroll"></div>' +
-    '<nav class="tabbar">' + [['today', 'Today', ICON.today], ['recovery', 'Recovery', ICON.heart], ['sleep', 'Sleep', ICON.moon], ['training', 'Training', ICON.bolt]].map(t => '<button data-tab="' + t[0] + '">' + t[2] + '<span>' + t[1] + '</span></button>').join('') + '</nav>' +
+    '<nav class="tabbar">' + [['today', 'Today', ICON.today], ['recovery', 'Recovery', ICON.heart], ['sleep', 'Sleep', ICON.moon], ['training', 'Training', ICON.bolt], ['plan', 'Plan', ICON.plan]].map(t => '<button data-tab="' + t[0] + '">' + t[2] + '<span>' + t[1] + '</span></button>').join('') + '</nav>' +
     '<div class="sheet" id="sheet"><div class="dim-bg" data-act="close"></div><div class="panel"><div class="grab"><i></i></div><div class="shead"><h2></h2><button class="ibtn" data-act="close" aria-label="Close">' + ICON.x + '</button></div><div class="sbody"></div></div></div><div class="toast"></div>';
   bindGestures();
   renderView();
@@ -756,7 +821,7 @@ function renderView() {
   let h;
   if (!S.model) h = header('Pulse', 'Loading your data') + '<div class="stack"><div class="skel"></div><div class="skel" style="height:150px"></div><div class="skel"></div></div>';
   else if (!S.ev) h = header('Pulse', '') + '<div class="card empty"><b>No data came back</b><p>Either the garmin-pull workflow has not stored data yet, or your login email does not match the access policy in Supabase' + (auth.s && auth.s.email ? ' (you are signed in as ' + esc(auth.s.email) + ')' : '') + '. Check Settings, then the policy emails in the SQL editor.</p></div>';
-  else h = ({ today: viewToday, recovery: viewRecovery, sleep: viewSleep, training: viewTraining }[S.tab] || viewToday)();
+  else h = ({ today: viewToday, recovery: viewRecovery, sleep: viewSleep, training: viewTraining, plan: viewPlan }[S.tab] || viewToday)();
   sc.innerHTML = h; sc.scrollTop = keep; post(sc);
 }
 function post(el) {
@@ -822,7 +887,8 @@ function hero(ev) {
 /* ---------- today ---------- */
 function viewToday() {
   const m = S.model, ev = S.ev, p = S.plan, T = ev.tier ? TIERS[ev.tier] : null;
-  let h = header('greet', fmtDate(ev.day.date) + ' · ' + syncText()) + '<div class="stack">' + hero(ev);
+  const noSleep = new Date().getHours() >= 6 && !m.days.some(d => d.date === todayISO() && d.sleep);
+  let h = header('greet', fmtDate(ev.day.date) + ' · ' + syncText()) + (noSleep ? '<div class="banner">Last night\'s sleep has not arrived yet. Open Garmin Connect to sync your watch. The pipeline picks it up on its next run, and pulling to refresh here only reloads what is already stored.</div>' : '') + '<div class="stack">' + hero(ev);
   const rx = prescribe(ev, m);
   h += '<div class="grid2"><div class="card sug tap" data-open="rx" role="button" style="--i:2;--tr:' + (T ? TRGB[ev.tier] : '122,155,255') + '"><div class="ico">' + rx.ico + '</div><div><b>' + rx.head + '</b><p>' + esc(rx.short) + '</p></div></div>';
   const F = ev.focus ? FOCUS[ev.focus] : null;
@@ -892,6 +958,7 @@ function viewTraining() {
   let h = header('Training', ev.week.done + ' load this week') + '<div class="stack">';
   h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
   h += '<div class="card" style="--i:1.5"><h3>Intensity · endurance</h3>' + (function () { const zs = zoneStats(m, ev.day.date); return zoneRows(zs.d28) + '<div style="height:12px"></div>' + zoneChart(zs.weeks) + '<div style="margin-top:10px">' + zoneInsights(zs).map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>'; })() + '</div>';
+  h += calibCard();
   h += rpeCard();
   const vo = m.days.filter(d => isNum(d.vo2));
   if (vo.length >= 2) h += '<div class="card" style="--i:2"><div class="row"><div><div class="eyebrow">VO₂ max</div><div class="big num" style="margin-top:6px">' + vo[vo.length - 1].vo2 + '</div></div><div style="width:150px">' + spark(vo.map(d => d.vo2), { color: '#34f5c5' }) + '</div></div></div>';
@@ -942,6 +1009,11 @@ function sheetPlan() {
   const p = S.plan;
   return { title: 'Plan ahead', html: '<div class="stack"><div class="card why"><h3>Bedtime target</h3>Target sleep is the larger of 7 hours and your usual sleep duration (' + (p.target ? fmtDur(p.target) : 'not enough data yet') + '). Your usual wake time (' + (p.wake != null ? fmtClock(p.wake) : '–') + ') minus that target, plus 20 minutes allowed for time awake in bed, gives <b>' + (p.bed != null ? fmtClock(p.bed) : '–') + '</b>.</div><div class="card why"><h3>Weekly load budget</h3>Your typical week is the median of your last full weeks of training load (' + (p.week.target || 'not enough weeks yet') + '). This week so far: <b>' + p.week.done + '</b>. Going well past a typical week is when overload risk rises, so the budget shows what is left before you get there.</div></div>' };
 }
+function zoneSetCard() {
+  const cur = zsel(), B = cur.bounds;
+  const seg = ZSETS.map(z => '<button data-act="zoneset" data-v="' + z.id + '" class="' + (cur.id === z.id ? 'on' : '') + '">' + z.short + '</button>').join('');
+  return '<div class="card"><h3>Heart rate zones</h3><div class="seggrp">' + seg + '</div><div class="muted" style="margin-top:12px"><b style="color:#fff">' + esc(cur.name) + '</b> · ' + esc(cur.note) + '</div>' + (B ? '<div class="dim" style="margin-top:6px">' + ZNAME.map((n, i) => 'Z' + (i + 1) + ' ' + zoneRange(i, B)).join(' · ') + '</div>' : '') + '</div>';
+}
 function lockinCard() {
   const L = S.model && S.model.lockin; let body;
   if (!L || L.state === 'off') body = S.source === 'demo' ? 'Not used in demo.' : (LK_ON ? 'Not loaded yet.' : 'Not configured. Add LOCKIN_KEY in config.js.');
@@ -952,21 +1024,254 @@ function lockinCard() {
 function sheetSettings() {
   const demo = S.source === 'demo';
   const seg = ['push', 'normal', 'ease', 'recover', 'calib'].map(k => '<button data-act="demotier" data-v="' + k + '" class="' + (S.demo === k ? 'on' : '') + '">' + ({ push: 'Push', normal: 'Steady', ease: 'Ease', recover: 'Recover', calib: 'New' }[k]) + '</button>').join('');
-  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + lockinCard() +
+  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + phaseCard() + bodyCard() + zoneSetCard() + lockinCard() +
     (demo ? '<div class="card"><h3>Preview a state</h3><div class="seggrp">' + seg + '</div></div>' : '') +
     '<button class="btn" data-act="refresh">Refresh now</button>' + (demo ? '' : '<button class="btn ghost" data-act="clearcache">Clear saved copy</button>') + '<button class="btn ghost" data-act="signout">' + (demo ? 'Exit demo' : 'Sign out') + '</button>' +
     '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
 }
+function buildSheet(key) {
+  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
+}
+function refreshSheet() {
+  if (!S.sheet) return; const o = buildSheet(S.sheet), sh = $('#sheet'); if (!o || !sh) return;
+  const body = $('.sbody', sh), keep = body.scrollTop; $('h2', sh).textContent = o.title; body.innerHTML = o.html; body.scrollTop = keep; post(body);
+}
 function openSheet(key) {
   if (!S.ev && key !== 'settings') return;
-  const o = key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
-  if (!o) return;
+  const o = buildSheet(key); if (!o) return;
   const sh = $('#sheet'); $('h2', sh).textContent = o.title; const body = $('.sbody', sh); body.innerHTML = o.html; body.scrollTop = 0; post(body);
   S.sheet = key; sh.classList.add('open'); history.pushState({ sheet: key }, '');
 }
 function closeSheet(fromPop) {
   const sh = $('#sheet'); if (!sh || !S.sheet) return; sh.classList.remove('open'); S.sheet = null;
   if (!fromPop && history.state && history.state.sheet) history.back();
+}
+
+
+/* ================= body metrics ================= */
+const BODY_FIELDS = [['neck', 'Neck'], ['shoulders', 'Shoulders'], ['chest', 'Chest'], ['waist', 'Waist (navel)'], ['hips', 'Hips'], ['bicepL', 'Biceps L'], ['bicepR', 'Biceps R'], ['forearmL', 'Forearm L'], ['forearmR', 'Forearm R'], ['thighL', 'Thigh L'], ['thighR', 'Thigh R'], ['calfL', 'Calf L'], ['calfR', 'Calf R']];
+const f1 = v => (isNum(v) ? String(Math.round(v * 10) / 10) : '–');
+const latestBody = m => { const b = (m && m.body) || []; return b.length ? b[b.length - 1] : null; };
+function latestHeight(m) { const b = ((m && m.body) || []).slice().reverse().find(r => isNum(r.height_cm)); return b ? b.height_cm : null; }
+function navyBF(sex, hCm, neckCm, waistCm, hipCm) {
+  // The 86.010 / 163.205 constants are for inches, so convert from cm first.
+  if (!hCm || !neckCm || !waistCm) return null;
+  const h = hCm / 2.54, neck = neckCm / 2.54, waist = waistCm / 2.54, hip = hipCm ? hipCm / 2.54 : null;
+  if (sex === 'female') { if (!hip || waist + hip - neck <= 0) return null; return 163.205 * Math.log10(waist + hip - neck) - 97.684 * Math.log10(h) - 78.387; }
+  if (waist - neck <= 0) return null;
+  return 86.010 * Math.log10(waist - neck) - 70.041 * Math.log10(h) + 36.76;
+}
+const bAvg = (r, a, b) => { const x = r.c && r.c[a], y = r.c && r.c[b]; return isNum(x) && isNum(y) ? (x + y) / 2 : isNum(x) ? x : isNum(y) ? y : null; };
+const BODY_ROWS = [['Weight', 'kg', r => r.weight_kg], ['Body fat', '%', r => r.bodyfat_pct], ['Waist', 'cm', r => r.c && r.c.waist], ['Chest', 'cm', r => r.c && r.c.chest], ['Shoulders', 'cm', r => r.c && r.c.shoulders], ['Biceps', 'cm', r => bAvg(r, 'bicepL', 'bicepR')], ['Forearm', 'cm', r => bAvg(r, 'forearmL', 'forearmR')], ['Thigh', 'cm', r => bAvg(r, 'thighL', 'thighR')], ['Calf', 'cm', r => bAvg(r, 'calfL', 'calfR')]];
+function lastTwo(rows, g) { const v = rows.map(r => ({ d: r.day, x: g(r) })).filter(o => isNum(o.x)); return v.length ? { cur: v[v.length - 1], prev: v.length > 1 ? v[v.length - 2] : null } : null; }
+async function restWrite(path, method, body, prefer) {
+  const go = async () => fetch(BASE + '/rest/v1/' + path, { method, headers: { apikey: KEY, Authorization: 'Bearer ' + (await auth.token()), 'Content-Type': 'application/json', Prefer: prefer || 'return=minimal' }, body: JSON.stringify(body) });
+  let r = await go(); if (r.status === 401) { await auth.refresh(); r = await go(); }
+  if (!r.ok) throw new Error('Save failed (' + r.status + ')' + (r.status === 404 ? ': run schema_body.sql in Supabase' : r.status === 403 || r.status === 401 ? ': check the access policy' : ''));
+}
+
+/* ---------- body trend charts ---------- */
+const BM = (k, name, unit, series) => ({ k, name, unit, series });
+const cg = key => r => r.c && r.c[key];
+const BODY_METRICS = [
+  BM('weight', 'Weight', 'kg', [['Weight', r => r.weight_kg, '#5ab8ff']]),
+  BM('bf', 'Body fat', '%', [['Body fat', r => r.bodyfat_pct, '#ffc24b']]),
+  BM('waist', 'Waist', 'cm', [['Waist', cg('waist'), '#ffc24b']]),
+  BM('chest', 'Chest', 'cm', [['Chest', cg('chest'), '#34f5c5']]),
+  BM('shoulders', 'Shoulders', 'cm', [['Shoulders', cg('shoulders'), '#34f5c5']]),
+  BM('biceps', 'Biceps', 'cm', [['Left', cg('bicepL'), '#b07bff'], ['Right', cg('bicepR'), '#5ab8ff']]),
+  BM('forearm', 'Forearm', 'cm', [['Left', cg('forearmL'), '#b07bff'], ['Right', cg('forearmR'), '#5ab8ff']]),
+  BM('thigh', 'Thigh', 'cm', [['Left', cg('thighL'), '#b07bff'], ['Right', cg('thighR'), '#5ab8ff']]),
+  BM('calf', 'Calf', 'cm', [['Left', cg('calfL'), '#b07bff'], ['Right', cg('calfR'), '#5ab8ff']]),
+  BM('neck', 'Neck', 'cm', [['Neck', cg('neck'), '#ff8a3d']]),
+  BM('hips', 'Hips', 'cm', [['Hips', cg('hips'), '#ff8a3d']]),
+];
+const dayNum = iso => Date.parse(iso + 'T00:00:00Z') / 86400000;
+const shortDate = iso => parseInt(iso.slice(8), 10) + ' ' + MN[parseInt(iso.slice(5, 7), 10) - 1];
+function timeChart(series, unit) {
+  const w = 340, h = 200, L = 36, R = 12, T = 16, B = 24, cid = ++UID, all = [].concat(...series.map(x => x.pts));
+  if (all.length < 2) return '<div class="muted" style="padding:20px 0">Add at least two entries to see a trend.</div>';
+  const t0 = Math.min(...all.map(p => p.t)), t1 = Math.max(...all.map(p => p.t)), span = Math.max(1, t1 - t0);
+  let lo = Math.min(...all.map(p => p.v)), hi = Math.max(...all.map(p => p.v));
+  const minSpan = unit === 'kg' ? 1 : unit === '%' ? 1 : 1; if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+  const padv = (hi - lo) * 0.15; lo -= padv; hi += padv;
+  const X = t => L + (w - L - R) * (t - t0) / span, Y = v => T + (h - T - B) * (1 - (v - lo) / (hi - lo));
+  let s = '<svg viewBox="0 0 ' + w + ' ' + h + '">';
+  for (let k = 0; k < 4; k++) { const v = lo + (hi - lo) * k / 3, y = Y(v); s += '<line x1="' + L + '" x2="' + (w - R) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) + '" stroke="rgba(255,255,255,.07)"/><text class="ax" x="' + (L - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end">' + f1(v) + '</text>'; }
+  series.forEach(sr => {
+    const p = sr.pts.slice().sort((a, b) => a.t - b.t); if (!p.length) return;
+    const id = 'g' + (++UID);
+    if (series.length === 1 && p.length > 1) s += '<defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + sr.color + '" stop-opacity=".32"/><stop offset="1" stop-color="' + sr.color + '" stop-opacity="0"/></linearGradient></defs><path d="M' + p.map(q => X(q.t).toFixed(1) + ',' + Y(q.v).toFixed(1)).join(' L') + ' L' + X(p[p.length - 1].t).toFixed(1) + ',' + (h - B) + ' L' + X(p[0].t).toFixed(1) + ',' + (h - B) + ' Z" fill="url(#' + id + ')"/>';
+    if (p.length > 1) s += '<path d="M' + p.map(q => X(q.t).toFixed(1) + ',' + Y(q.v).toFixed(1)).join(' L') + '" fill="none" stroke="' + sr.color + '" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" style="filter:drop-shadow(0 0 5px ' + sr.color + '77)"/>';
+    p.forEach((q, i) => { const last = i === p.length - 1; s += '<circle cx="' + X(q.t).toFixed(1) + '" cy="' + Y(q.v).toFixed(1) + '" r="' + (last ? 5 : 3.4) + '" fill="' + sr.color + '"' + (last ? ' stroke="#fff" stroke-width="1.6"' : '') + '/>'; });
+  });
+  const dates = Array.from(new Set(all.map(p => p.d))).sort();
+  const xl = [dates[0]].concat(span > 40 ? [dates[Math.floor((dates.length - 1) / 2)]] : []).concat(dates.length > 1 ? [dates[dates.length - 1]] : []);
+  xl.forEach((d, k) => { s += '<text class="ax" x="' + X(dayNum(d)).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="' + (k === 0 ? 'start' : k === xl.length - 1 ? 'end' : 'middle') + '">' + shortDate(d) + '</text>'; });
+  s += '<line class="cur" x1="0" x2="0" y1="' + T + '" y2="' + (h - B) + '" stroke="rgba(255,255,255,.45)" style="display:none"/>';
+  CH[cid] = { w, items: dates.map(d => ({ x: X(dayNum(d)), text: shortDate(d) + ' · ' + series.map(sr => { const q = sr.pts.find(p => p.d === d); return q ? (series.length > 1 ? sr.name + ' ' : '') + f1(q.v) + ' ' + unit : null; }).filter(Boolean).join(', ') })) };
+  return '<div class="chart" data-cid="' + cid + '">' + s + '</svg><div class="tip"></div></div>' + (series.length > 1 ? '<div class="legend">' + series.map(sr => '<span><i style="background:' + sr.color + '"></i>' + sr.name + '</span>').join('') + '</div>' : '');
+}
+function bodyTrendCard(i) {
+  const rows = (S.model.body || []).slice().sort((a, b) => (a.day < b.day ? -1 : 1)), key = S.bodyMetric || 'weight', met = BODY_METRICS.find(x => x.k === key) || BODY_METRICS[0];
+  const chips = BODY_METRICS.map(x => { const has = rows.some(r => x.series.some(sr => isNum(sr[1](r)))); return '<button class="chip' + (x.k === met.k ? ' on' : '') + (has ? '' : ' empty') + '" data-act="bodymetric" data-v="' + x.k + '">' + x.name + '</button>'; }).join('');
+  const series = met.series.map(sr => ({ name: sr[0], color: sr[2], pts: rows.filter(r => isNum(sr[1](r))).map(r => ({ d: r.day, t: dayNum(r.day), v: +sr[1](r) })) }));
+  const stats = series.filter(sr => sr.pts.length).map(sr => {
+    const a = sr.pts[0], z = sr.pts[sr.pts.length - 1], days = dayNum(z.d) - dayNum(a.d), dlt = z.v - a.v;
+    return '<div class="ins"><span style="color:' + sr.color + '">●</span><div><b style="color:#fff">' + (series.length > 1 ? sr.name + ' ' : '') + f1(z.v) + ' ' + met.unit + '</b>' + (sr.pts.length > 1 ? ' · ' + (dlt >= 0 ? '+' : '−') + f1(Math.abs(dlt)) + ' ' + met.unit + ' since ' + shortDate(a.d) + (days >= 21 ? ' (' + (dlt >= 0 ? '+' : '−') + f1(Math.abs(dlt / days * 30)) + ' per month)' : '') : ' · first entry') + '</div></div>';
+  }).join('');
+  return '<div class="card" style="--i:' + (i || 0) + '"><h3>Trends</h3><div class="chiprow">' + chips + '</div><div style="margin-top:12px">' + timeChart(series, met.unit) + '</div>' + (stats || '') + '</div>';
+}
+function sheetBody() {
+  const m = S.model, rows = m.body || [], last = rows[rows.length - 1] || {}, lc = last.c || {}, sex = store.get('sex') || '';
+  const inp = (id, label, ph, val) => '<div><div class="flabel">' + label + '</div><input class="inp" id="bm-' + id + '" inputmode="decimal" autocomplete="off" placeholder="' + (ph == null ? '' : esc(ph)) + '" value="' + (val == null ? '' : esc(val)) + '"></div>';
+  let h = '<div class="stack">' + bodyTrendCard(0) + '<div class="card" style="--i:1"><h3>New measurement</h3><div class="fgrid"><div><div class="flabel">Date</div><input class="inp" type="date" id="bm-day" value="' + todayISO() + '"></div>' + inp('weight', 'Weight kg', last.weight_kg) + inp('bf', 'Body fat %', last.bodyfat_pct) + inp('height', 'Height cm', null, last.height_cm || latestHeight(m)) + '</div>' +
+    '<div class="flabel" style="margin:16px 0 8px">Tape measurements, cm</div><div class="fgrid">' + BODY_FIELDS.map(f => inp(f[0], f[1], lc[f[0]])).join('') + '</div>' +
+    '<div class="flabel" style="margin:16px 0 8px">Estimate body fat from tape (US Navy method)</div><div class="fgrid"><div><select class="inp" id="bm-sex"><option value="">Choose sex</option><option value="male"' + (sex === 'male' ? ' selected' : '') + '>Male</option><option value="female"' + (sex === 'female' ? ' selected' : '') + '>Female</option></select></div><div><button class="btn ghost" style="padding:12px" data-act="estbf">Estimate</button></div></div>' +
+    '<div class="dim" style="margin-top:8px">Needs height, neck, waist (and hips for women). Accuracy is roughly plus or minus 3 points. Only filled fields are saved, and empty ones keep their earlier values for that date.</div>' +
+    '<button class="btn" style="margin-top:16px" data-act="savebody">Save</button></div>';
+  const wk = lastTwo(rows, r => r.weight_kg), ch = BODY_ROWS.map(b => { const t = lastTwo(rows, b[2]); return t && t.prev ? '<tr><td>' + b[0] + '</td><td>' + f1(t.cur.x) + ' ' + b[1] + '</td><td style="color:' + (t.cur.x - t.prev.x === 0 ? 'var(--dim)' : 'var(--txt)') + '">' + (t.cur.x - t.prev.x > 0 ? '+' : t.cur.x - t.prev.x < 0 ? '−' : '±') + f1(Math.abs(t.cur.x - t.prev.x)) + '</td></tr>' : ''; }).join('');
+  if (ch) h += '<div class="card" style="--i:1"><h3>Change since the previous entry</h3><table class="tbl">' + ch + '</table></div>';
+  h += '<div class="card why" style="--i:4"><h3>Weight from iPhone Health</h3>A web app cannot read Apple Health directly. An iOS Shortcuts automation can send your latest weight here, and I can set that up with a small secured endpoint if you want it. Until then, type it in.</div></div>';
+  return { title: 'Body metrics', html: h };
+}
+async function saveBody() {
+  const val = id => { const x = parseFloat((($('#bm-' + id) || {}).value || '').trim().replace(',', '.')); return isFinite(x) && x > 0 ? x : null; };
+  const day = ($('#bm-day') || {}).value || todayISO(), rows = S.model.body || [], prev = rows.find(r => r.day === day) || {};
+  const c = Object.assign({}, prev.c || {}); BODY_FIELDS.forEach(f => { const v = val(f[0]); if (v != null) c[f[0]] = v; });
+  const row = { day, weight_kg: val('weight') != null ? val('weight') : (prev.weight_kg != null ? prev.weight_kg : null), bodyfat_pct: val('bf') != null ? val('bf') : (prev.bodyfat_pct != null ? prev.bodyfat_pct : null), height_cm: val('height') != null ? val('height') : (prev.height_cm != null ? prev.height_cm : latestHeight(S.model)), c, source: 'manual' };
+  if (row.weight_kg == null && row.bodyfat_pct == null && !Object.keys(c).length) { toast('Enter at least one value'); return; }
+  try { if (S.source !== 'demo') await restWrite('body_metrics?on_conflict=day', 'POST', [row], 'resolution=merge-duplicates,return=minimal'); }
+  catch (e) { toast(e.message); return; }
+  S.model.body = rows.filter(r => r.day !== day).concat([row]).sort((a, b) => (a.day < b.day ? -1 : 1));
+  if (S.source !== 'demo') store.set('model', S.model);
+  toast('Saved'); renderView(); refreshSheet();
+}
+function estimateBF() {
+  const val = id => { const x = parseFloat((($('#bm-' + id) || {}).value || '').trim().replace(',', '.')); return isFinite(x) && x > 0 ? x : null; };
+  const sex = ($('#bm-sex') || {}).value; if (!sex) { toast('Choose sex first'); return; } store.set('sex', sex);
+  const last = latestBody(S.model) || {}, lc = last.c || {};
+  const bf = navyBF(sex, val('height') || latestHeight(S.model), val('neck') || lc.neck, val('waist') || lc.waist, val('hips') || lc.hips);
+  if (bf == null || !isFinite(bf)) { toast('Needs height, neck and waist' + (sex === 'female' ? ' and hips' : '')); return; }
+  $('#bm-bf').value = (Math.round(bf * 10) / 10).toFixed(1); toast('Estimated ' + bf.toFixed(1) + '% (plus or minus 3)');
+}
+function bodyCard() {
+  const last = latestBody(S.model);
+  return '<div class="card"><h3>Body metrics</h3>' + (last ? '<div class="kv"><span class="dim">Latest</span><b>' + fmtDate(last.day) + '</b>' + (isNum(last.weight_kg) ? '<span class="dim">Weight</span><b>' + f1(last.weight_kg) + ' kg</b>' : '') + (isNum(last.bodyfat_pct) ? '<span class="dim">Body fat</span><b>' + f1(last.bodyfat_pct) + '%</b>' : '') + (last.c && isNum(last.c.waist) ? '<span class="dim">Waist</span><b>' + f1(last.c.waist) + ' cm</b>' : '') + '</div>' : '<div class="muted">No measurements yet.</div>') + '<button class="btn" style="margin-top:14px" data-open="body">Measurements and trends</button></div>';
+}
+function phaseCard() {
+  const ph = phaseInfo(todayISO());
+  return '<div class="card"><h3>Training phase</h3><div class="muted"><b style="color:#fff">' + esc(ph.p.name) + '</b>' + (ph.p.id === 'strength' ? ' until ' + fmtDate(ph.end) + ' (' + ph.daysLeft + ' days)' : '') + '</div><div class="flabel" style="margin-top:14px">Strength and muscle phase ends</div><input class="inp" type="date" data-pref="strengthEnd" value="' + ph.end + '"><div class="dim" style="margin-top:8px">After this date the plan switches to grip, mobility and getting leaner.</div></div>';
+}
+
+/* ================= weekly plan ================= */
+const PHASES = { strength: { id: 'strength', name: 'Strength and muscle', goal: 'gain' }, lean: { id: 'lean', name: 'Grip, mobility and leaner', goal: 'lean' } };
+function phaseInfo(dateISO) {
+  const end = store.get('strengthEnd') || CFG.STRENGTH_END || '2027-02-28';
+  return { p: dateISO <= end ? PHASES.strength : PHASES.lean, end, daysLeft: dayDiff(end, todayISO()) };
+}
+const SES = {
+  rest: { name: 'Rest day', kind: 'rest', rpe: [1, 2], min: 0, icon: '🛌', tip: 'Full rest. A relaxed walk is fine. Sleep is the training today.' },
+  mobility: { name: 'Mobility and easy movement', kind: 'mob', rpe: [2, 3], min: 25, icon: '🧘', tip: '15 to 25 minutes: hips, thoracic spine, shoulders and ankles, plus an easy walk. Nothing that leaves you tired.' },
+  lower_str: { name: 'Lower body, strength', kind: 'gym', rpe: [7, 9], min: 65, icon: '🏋️', tip: 'Main squat or hinge: build to a top set at RPE 8 to 9, then two back-off sets at RPE 7. Accessories at RPE 7 to 8.' },
+  lower_vol: { name: 'Lower body, volume', kind: 'gym', rpe: [7, 8], min: 60, icon: '🏋️', tip: 'Three to four sets of 8 to 12 per movement at RPE 7 to 8 (one to three reps in reserve). Strict form, controlled lowering.' },
+  upper_a: { name: 'Upper body A, push focus', kind: 'gym', rpe: [7, 9], min: 60, icon: '🏋️', tip: 'Heavy press first (top set RPE 8 to 9), then rows and shoulders at RPE 7 to 8. Isolation work can finish at RPE 9.' },
+  upper_b: { name: 'Upper body B, pull focus', kind: 'gym', rpe: [7, 9], min: 60, icon: '🏋️', tip: 'Weighted pull-ups or rows first (top set RPE 8 to 9), then pressing and arms at RPE 7 to 8. Finish with grip work if you like.' },
+  z2: { name: 'Easy aerobic, Zone 2', kind: 'cardio', rpe: [3, 4], min: 45, icon: '🏃', tip: 'Conversational pace for 40 to 60 minutes. It builds your aerobic base and speeds recovery between lifting days.' },
+  quality: { name: 'Quality run or ride', kind: 'cardio', hard: true, rpe: [7, 9], min: 45, icon: '⚡', tip: 'Warm up 15 minutes, then intervals (for example 4 x 4 min hard) or a 20 minute tempo, then cool down. Keep it at least two days from your next heavy leg session.' },
+  grip_a: { name: 'Strength with grip work A', kind: 'gym', rpe: [7, 8], min: 60, icon: '🤜', tip: 'Heavy compound lifts at RPE 7 to 8, stopping one to two reps short of failure while you are getting leaner. Finish with dead hangs, farmer carries and thick-bar holds.' },
+  grip_b: { name: 'Strength with grip work B', kind: 'gym', rpe: [7, 8], min: 60, icon: '🤜', tip: 'Pulling and pressing at RPE 7 to 8, then plate pinches, wrist work and heavy carries. Keep volume moderate so grip is fresh for the next session.' },
+  intervals: { name: 'Intervals', kind: 'cardio', hard: true, rpe: [8, 9], min: 45, icon: '⚡', tip: 'Warm up 15 minutes, then hard repeats (for example 6 x 3 min) with easy jogging between, then cool down. This is your main calorie and fitness session of the week.' },
+  long_z2: { name: 'Long easy session', kind: 'cardio', rpe: [3, 5], min: 75, icon: '🚴', tip: 'Steady and relaxed for 60 to 90 minutes. Fuel properly: a long session in a deficit is where people undereat.' },
+};
+const WEEK = { strength: ['lower_str', 'upper_a', 'z2', 'lower_vol', 'upper_b', 'quality', 'rest'], lean: ['grip_a', 'z2', 'intervals', 'grip_b', 'mobility', 'long_z2', 'rest'] };
+const mk = key => Object.assign({ key }, SES[key], { rpe: SES[key].rpe.slice() });
+const rpeText = r => (r[0] === r[1] ? 'RPE ' + r[0] : 'RPE ' + r[0] + '–' + r[1]);
+const rpeCol = r => (r[1] <= 4 ? '#5ab8ff' : r[1] <= 6 ? '#34f5c5' : r[1] <= 8 ? '#ffc24b' : '#ff5f8d');
+function weeklySrpe(m, ws) { return m.rpe ? m.rpe.sessions.filter(s => s.act.date >= ws && s.act.date <= addDays(ws, 6)).reduce((t, s) => t + s.srpe, 0) : 0; }
+function planWeek(m, ev) {
+  const today = todayISO(), ws = weekStart(today), wk = weekLoad(m, today), tier = ev.tier, hr = new Date().getHours(), stale = ev.day.date < today;
+  const high = !!(wk.target && wk.done / wk.target > 1.25), pace = wk.target ? wk.done / (wk.target * (dow(today) + 0.5) / 7) : null;
+  const days = []; let carry = null, highNoted = false;
+  for (let i = 0; i < 7; i++) {
+    const date = addDays(ws, i), st = date < today ? 'past' : date === today ? 'today' : 'future', d = { date, i, st, notes: [] };
+    if (st === 'past') {
+      d.acts = m.acts.filter(a => a.date === date);
+      const used = new Set((m.rpe ? m.rpe.sessions : []).map(x => x.entry));
+      d.extra = ((m.lockin && m.lockin.entries) || []).filter(e => e.date === date && isNum(e.rpe) && !used.has(e));
+      days.push(d); continue;
+    }
+    let s = mk(WEEK[phaseInfo(date).p.id][i]);
+    if (carry && (s.kind === 'rest' || s.kind === 'mob' || (s.kind === 'cardio' && !s.hard))) { d.notes.push('Moved here from earlier this week: ' + SES[carry].name + '.'); s = mk(carry); carry = null; }
+    if (st === 'today' && tier) {
+      if (tier === 'recover' && s.kind !== 'rest' && s.kind !== 'mob') { carry = s.key; d.notes.push('Your verdict says recover, so today becomes an easy day and "' + s.name + '" moves to the next free easy day.'); s = mk('mobility'); }
+      else if (tier === 'ease') {
+        if (s.kind === 'gym') { s.rpe = [Math.max(5, s.rpe[0] - 1), Math.max(6, s.rpe[1] - 2)]; s.min = Math.round(s.min * 0.75 / 5) * 5; d.notes.push('Ease off: cut about a third of the sets and stop about three reps short.'); }
+        else if (s.kind === 'cardio' && s.hard) { s = mk('z2'); d.notes.push('Ease off: the hard session becomes an easy aerobic one.'); }
+        else if (s.kind === 'cardio') { s.min = Math.min(s.min, 40); d.notes.push('Ease off: keep it short and truly easy.'); }
+      } else if (tier === 'push') d.notes.push('You are primed. The top of the RPE range is available on your main lift.');
+      else d.notes.push('Stay in control: no grinding reps today.');
+      if (stale) d.notes.push("Based on yesterday's data until last night's sleep arrives.");
+      const bbNow = ev.day.date === today ? ev.day.bbNow : null;
+      if (isNum(bbNow) && hr >= 15 && bbNow < 25 && s.kind !== 'rest' && s.kind !== 'mob') d.notes.push('Body Battery is low (' + Math.round(bbNow) + '). Keep it short or move it to tomorrow.');
+    }
+    if (high && st === 'future') {
+      if (s.kind === 'gym') { s.rpe = [s.rpe[0], Math.max(s.rpe[0], s.rpe[1] - 1)]; if (!highNoted) { d.notes.push("This week's load is already high, so the RPE ceiling drops by one."); highNoted = true; } }
+      else if (s.kind === 'cardio' && s.hard) { s = mk('z2'); d.notes.push("This week's load is already high: the hard session becomes an easy one."); }
+    }
+    if (i > 0 && s.key.indexOf('lower') === 0 && days[i - 1] && days[i - 1].s && days[i - 1].s.hard) d.notes.push('Hard cardio yesterday: ease into the first sets.');
+    d.s = s; days.push(d);
+  }
+  const planned = days.filter(d => d.s && d.s.kind !== 'rest').reduce((t, d) => t + Math.round((d.s.rpe[0] + d.s.rpe[1]) / 2 * d.s.min), 0);
+  const prev = []; for (let w = 1; w <= 4; w++) { const a = addDays(ws, -7 * w), v = weeklySrpe(m, a); if (v > 0) prev.push(v); }
+  return { days, wk, pace, high, stale, tier, planned, doneS: weeklySrpe(m, ws), typS: prev.length >= 2 ? medOf(prev) : null, ws };
+}
+const CAP = { push: ['High', 'You can train hard. Use it on your key session.'], normal: ['Good', 'Train as planned and stay in control.'], ease: ['Limited', 'Keep intensity down and trim volume.'], recover: ['Low', 'Rest and protect sleep.'] };
+function phaseCheck(m, ph) {
+  const rows = (m.body || []).filter(r => isNum(r.weight_kg));
+  if (rows.length < 2) return '<div class="card why" style="--i:5"><h3>Phase check</h3>Add weight and tape measurements in Settings, under Body metrics, and the plan will check your progress against this phase.</div>';
+  const since = addDays(todayISO(), -42), first = rows.find(r => r.day >= since) || rows[0], last = rows[rows.length - 1], days = dayDiff(last.day, first.day);
+  if (days < 10) return '<div class="card why" style="--i:5"><h3>Phase check</h3>You need two weight entries at least 10 days apart for a trend. Your weekly average beats any single morning weight.</div>';
+  const perWeek = (last.weight_kg - first.weight_kg) / days * 7, pct = perWeek / last.weight_kg * 100, band = ph.p.goal === 'gain' ? [0.15, 0.5] : [-0.8, -0.2];
+  const st = pct >= band[0] && pct <= band[1] ? ['On track', 'up'] : (ph.p.goal === 'gain' ? (pct < band[0] ? ['Slow', 'warn'] : ['Fast', 'warn']) : (pct > band[1] ? ['Not losing yet', 'warn'] : ['Fast', 'warn']));
+  const chg = b => { const a = b[2](first), z = b[2](last); return isNum(a) && isNum(z) && z !== a ? b[0] + ' ' + (z > a ? '+' : '−') + f1(Math.abs(z - a)) + ' ' + b[1] : null; };
+  const items = [BODY_ROWS[2], BODY_ROWS[3], BODY_ROWS[5], BODY_ROWS[7]].map(chg).filter(Boolean);
+  return '<div class="card act tap" style="--i:5" data-open="body" role="button"><div class="row"><h3 style="margin:0">Phase check · ' + days + ' days</h3><span class="dim">Trends ›</span></div><div style="height:10px"></div><div class="row" style="align-items:baseline"><div class="big num">' + (perWeek >= 0 ? '+' : '−') + f1(Math.abs(perWeek)) + '<span class="muted" style="font-size:15px"> kg/week</span></div><span class="delta ' + st[1] + '" style="margin:0">' + st[0] + '</span></div><div class="muted" style="margin-top:8px">' + (ph.p.goal === 'gain' ? 'Lean gaining usually runs about 0.15 to 0.5% of body weight per week.' : 'A steady cut usually runs about 0.2 to 0.8% of body weight per week while keeping strength.') + '</div>' + (items.length ? '<div class="ins"><span>📏</span><div>' + items.join(' · ') + '</div></div>' : '') + '</div>';
+}
+function viewPlan() {
+  const m = S.model, ev = S.ev, pw = planWeek(m, ev), ph = phaseInfo(todayISO()), cap = ev.tier ? CAP[ev.tier] : ['Unknown', 'Your verdict is still calibrating.'], bb = ev.day;
+  let h = header('Plan', ph.p.name + (ph.p.id === 'strength' ? ' · ' + ph.daysLeft + ' days left' : '')) + '<div class="stack">';
+  h += '<div class="card" style="--i:1"><div class="row"><div class="eyebrow">Capacity today</div><span class="chip" style="padding:4px 10px">' + (ev.tier ? TIERS[ev.tier].name : 'Learning') + '</span></div><div class="big" style="margin:8px 0 4px">' + cap[0] + '</div><div class="muted">' + cap[1] + '</div><div class="stats3"><div><b>' + (isNum(bb.bbNow) && bb.date === todayISO() ? Math.round(bb.bbNow) : '–') + '</b><span>Battery now</span></div><div><b>' + (isNum(bb.bbMax) ? Math.round(bb.bbMax) : '–') + '</b><span>Peak</span></div><div><b>' + pw.wk.done + '</b><span>Load this week</span></div></div>' +
+    '<div class="muted" style="margin-top:10px">' + (pw.wk.target ? 'Typical week ' + pw.wk.target + '. ' + (pw.pace == null ? '' : pw.pace > 1.3 ? 'You are ahead of your usual pace.' : pw.pace < 0.6 ? 'You are behind your usual pace, so there is room for a quality session.' : 'You are on your usual pace.') : 'Your typical week appears after about two full weeks of training.') + '</div></div>';
+  h += '<div class="card" style="--i:2"><h3>This week</h3>' + pw.days.map(d => dayRow(d)).join('') + '</div>';
+  const tot = Math.max(pw.doneS + pw.planned, pw.typS || 0, 1);
+  h += '<div class="card" style="--i:3"><h3>RPE load budget</h3><div class="row" style="align-items:baseline"><div class="big num">' + (pw.doneS + pw.planned) + '</div><div class="muted">' + (pw.typS ? 'typical ' + Math.round(pw.typS) : 'typical week unlocks later') + '</div></div><div class="bar"><i style="width:' + clamp((pw.doneS + pw.planned) / tot * 100, 3, 100) + '%"></i></div><div class="muted">Done ' + pw.doneS + ' (RPE times minutes, from sessions you logged) plus ' + pw.planned + ' planned. This is a rough guide: lifting load counts only when your logged RPE matches a watch session.</div></div>';
+  h += phaseCheck(m, ph);
+  h += '<div class="card why" style="--i:6"><h3>How to use RPE</h3><b>RPE 10</b> nothing left. <b>9</b> one rep left. <b>8</b> two reps left. <b>7</b> three reps left. <b>6</b> four or more left.<br>For cardio: <b>3 to 4</b> you can chat easily, <b>6 to 7</b> comfortably hard, <b>8 to 9</b> hard enough that you count the seconds.<br><br>The plan lowers the ceiling when your verdict, battery or weekly load say so, and raises nothing above the template. It is a starting template: tell me your real split and I will make it yours.</div></div>';
+  return h;
+}
+function dayRow(d) {
+  const dn = DN[dow(d.date)], num = parseInt(d.date.slice(8), 10), left = '<div class="dt"><small>' + dn + '</small><b>' + num + '</b></div>';
+  if (d.st === 'past') {
+    const parts = d.acts.map(a => { const rs = rpeOf(S.model, a.id); return (ACT_EMOJI[a.type] || '⚡') + ' ' + esc(actLabel(a)) + ' ' + fmtDur(a.dur) + (rs ? ' · RPE ' + rs.entry.rpe : ''); }).concat(d.extra.map(e => '📝 ' + esc(e.cat) + ' · RPE ' + e.rpe));
+    return '<div class="day past" data-open="day:' + d.date + '" role="button">' + left + '<div><div class="nm">' + (parts.length ? parts.join('<br>') : '<span class="dim">Nothing recorded</span>') + '</div></div><span class="dim">✓</span></div>';
+  }
+  const s = d.s, pill = s.kind === 'rest' ? '<span class="dim">Rest</span>' : '<span class="rpe" style="color:' + rpeCol(s.rpe) + ';background:' + rpeCol(s.rpe) + '22">' + rpeText(s.rpe) + '</span>';
+  return '<div class="day tap' + (d.st === 'today' ? ' today' : '') + '" data-open="day:' + d.date + '" role="button">' + left + '<div><div class="nm">' + s.icon + ' ' + esc(s.name) + '</div><div class="dim">' + (s.min ? s.min + ' min' : 'Recovery') + (d.st === 'today' ? ' · today' : '') + '</div></div>' + pill + '</div>';
+}
+function sheetDay(date) {
+  const pw = planWeek(S.model, S.ev), d = pw.days.find(x => x.date === date); if (!d) return null;
+  if (d.st === 'past') {
+    const rows = d.acts.map(a => { const rs = rpeOf(S.model, a.id); return '<div class="ins"><span>' + (ACT_EMOJI[a.type] || '⚡') + '</span><div><b style="color:#fff">' + esc(actLabel(a)) + '</b> · ' + fmtDur(a.dur) + (a.avgHr ? ' · avg ' + Math.round(a.avgHr) + ' bpm' : '') + ' · load ' + a.load + (rs ? ' · RPE ' + rs.entry.rpe : '') + '</div></div>'; }).join('') + d.extra.map(e => '<div class="ins"><span>📝</span><div>Lock-in: ' + esc(e.cat) + ' · RPE ' + e.rpe + ' (no matching watch recording)</div></div>').join('');
+    return { title: fmtDate(date), html: '<div class="stack"><div class="card">' + (rows || '<div class="muted">Nothing was recorded on this day.</div>') + '</div></div>' };
+  }
+  const s = d.s, B = curBounds();
+  let zl = '';
+  if (s.kind === 'cardio') zl = s.hard ? (B ? 'Hard efforts at ' + B[2] + '+ bpm (Z4 to Z5), easy recovery below ' + B[1] + ' bpm.' : 'Hard efforts in Z4 to Z5.') : (B ? 'Keep heart rate below ' + B[1] + ' bpm (Z1 to Z2).' : 'Stay in Z1 to Z2.');
+  else if (s.kind === 'gym') zl = 'Heart rate understates lifting, so use RPE or reps in reserve as your guide.';
+  return { title: fmtDate(date), html: '<div class="stack"><div class="card" style="--i:0"><div class="pl"><div class="ico" style="font-size:24px">' + s.icon + '</div><div><b style="font-size:20px">' + esc(s.name) + '</b><div class="muted">' + (s.min ? s.min + ' min' : 'Recovery') + (s.kind !== 'rest' ? ' · ' + rpeText(s.rpe) : '') + '</div></div></div><div class="hr"></div><div class="why">' + esc(s.tip) + '</div>' + (zl ? '<div class="ins"><span>❤️</span><div>' + esc(zl) + '</div></div>' : '') + '</div>' +
+    (d.notes.length ? '<div class="card" style="--i:1"><h3>Adjustments</h3>' + d.notes.map(n => '<div class="ins"><span>→</span><div>' + esc(n) + '</div></div>').join('') + '</div>' : '') +
+    '<div class="card why" style="--i:2"><h3>Phase</h3>' + esc(phaseInfo(date).p.name) + '. Future days show the template and are re-checked every morning against your recovery verdict, Body Battery and weekly load.</div></div>' };
 }
 
 /* ================= login, refresh, events ================= */
@@ -997,13 +1302,22 @@ function act(a, t) {
   else if (a === 'demo') startDemo('ease');
   else if (a === 'refresh') refresh();
   else if (a === 'close') closeSheet();
-  else if (a === 'demotier') { S.demo = t.dataset.v; setModel(demoModel(S.demo), 'demo'); openSheet('settings'); }
+  else if (a === 'demotier') { S.demo = t.dataset.v; setModel(demoModel(S.demo), 'demo'); refreshSheet(); }
+  else if (a === 'zoneset') { store.set('zoneset', t.dataset.v); setModel(S.model, S.source); refreshSheet(); }
+  else if (a === 'savebody') saveBody();
+  else if (a === 'bodymetric') { S.bodyMetric = t.dataset.v; refreshSheet(); }
+  else if (a === 'estbf') estimateBF();
   else if (a === 'clearcache') { store.del('model'); toast('Saved copy cleared'); }
   else if (a === 'signout') { closeSheet(); auth.out(); S.model = null; S.demo = null; S.source = ''; renderLogin(); }
 }
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-open],[data-tab],[data-act]'); if (!t) return;
   if (t.dataset.act) act(t.dataset.act, t); else if (t.dataset.open) openSheet(t.dataset.open); else if (t.dataset.tab) { if (S.sheet) closeSheet(); setTab(t.dataset.tab); }
+});
+document.addEventListener('change', e => {
+  const t = e.target; if (!t) return;
+  if (t.dataset && t.dataset.pref && t.value) { store.set(t.dataset.pref, t.value); if (S.model && S.ev) renderView(); toast('Saved'); }
+  if (t.id === 'bm-sex') store.set('sex', t.value);
 });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && S.mode === 'login' && e.target.id === 'pw') doLogin(); });
 window.addEventListener('popstate', () => { if (S.sheet) closeSheet(true); });
@@ -1020,6 +1334,10 @@ function bindGestures() {
     h.addEventListener('touchend', () => { drag = false; panel.style.transition = ''; panel.style.transform = ''; if (dy > 110) closeSheet(); });
   });
 }
+
+/* ---------- no pinch zoom, no double-tap zoom ---------- */
+['gesturestart', 'gesturechange', 'gestureend'].forEach(n => document.addEventListener(n, e => e.preventDefault()));
+document.addEventListener('touchmove', e => { if (e.touches && e.touches.length > 1) e.preventDefault(); }, { passive: false });
 
 /* ================= boot ================= */
 function boot() {
