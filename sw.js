@@ -1,6 +1,6 @@
 // Network first for the app shell, cache fallback when offline. Never touches Supabase calls.
-const CACHE = 'pulse-v4';
-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'config.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
+const CACHE = 'pulse-v8';
+const SHELL = ['./', 'index.html', 'style.css', 'config.js', 'js/core.js', 'js/training.js', 'js/body3d.js', 'js/progress.js', 'js/insights.js', 'js/model.js', 'js/charts.js', 'js/views.js', 'js/app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL).catch(() => {})).then(() => self.skipWaiting()));
