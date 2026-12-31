@@ -237,3 +237,22 @@ select.inp{background-image:none}
 .stack>*{min-width:0}
 .chiprow{max-width:100%}
 .chiprow .chip{padding:7px 12px;line-height:1.2}
+
+/* logging */
+.logcat{display:flex;flex-direction:column;align-items:center;gap:4px;padding:10px 2px;border-radius:14px;border:1.5px solid rgba(255,255,255,.12);background:rgba(255,255,255,.04);font:700 11.5px Inter,system-ui,sans-serif;color:var(--mut);text-align:center;min-height:64px;justify-content:center}
+.logcat.on{border-color:rgba(122,155,255,.8);background:rgba(122,155,255,.16);color:#fff}
+.rpeb{aspect-ratio:1;border-radius:50%;border:1.5px solid rgba(255,255,255,.16);font:700 13px Inter,system-ui,sans-serif;color:var(--txt);text-align:center;min-height:30px}
+.ibtn.plus{background:linear-gradient(135deg,#4f7bff,#9b5cff);border-color:transparent}
+/* web layout */
+body.web .scroll{left:0;right:0;max-width:1360px;margin:0 auto;padding:24px 32px 48px 140px}
+body.web .scroll>.stack{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:16px;align-items:start}
+body.web .scroll>.stack>.grid2{display:contents}
+body.web .scroll>.stack>.hero{grid-row:span 2}
+body.web .tabbar{left:24px;top:24px;bottom:auto;right:auto;width:88px;height:auto;max-width:none;margin:0;grid-template-columns:1fr;grid-auto-rows:74px;align-content:start}
+body.web .ptr{display:none}
+body.web .sheet{justify-content:center;align-items:center}
+body.web .sheet .panel{max-width:760px;width:calc(100% - 64px);height:88%;border-radius:28px;border-bottom:1px solid rgba(255,255,255,.12);align-self:center}
+body.web .toast{bottom:32px}
+body.web .scroll>.stack{grid-auto-flow:dense}
+body.web .sheet .panel{transform:translateY(100vh)}
+body.web .sheet.open .panel{transform:none}
