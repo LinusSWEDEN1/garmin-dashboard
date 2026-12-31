@@ -108,16 +108,20 @@ async function rest(path) {
 }
 async function loadLive() {
   const since = addDays(todayISO(), -75);
-  const [daily, acts, lock, hrRows, bodyRows] = await Promise.all([
+  const [daily, acts, lock, hrRows, bodyRows, crew, tlog] = await Promise.all([
     rest('raw_daily?select=day,endpoint,seq,payload&day=gte.' + since + '&order=day.asc&limit=1000'),
     rest('raw_activities?select=payload&start_local=gte.' + since + 'T00:00:00&order=start_local.desc&limit=300'),
     loadLockin().catch(e => ({ state: 'err', msg: e.message })),
     rest('hr_sessions?select=activity_id,n_hr,mean_hr,max_hr,max_30s,best,hist&start_local=gte.' + since + 'T00:00:00&limit=500').catch(() => []),
     rest('body_metrics?select=*&order=day.asc&limit=500').catch(() => []),
+    loadCrew().catch(e => ({ state: 'err', msg: e.message })),
+    rest('training_log?select=*&order=day.asc&limit=1000').catch(() => []),
   ]);
   const m = buildModel(daily, acts.map(a => a.payload));
   m.lockin = lock;
   m.body = bodyRows || [];
+  m.crew = crew;
+  m.tlog = tlog || [];
   m.hr = {};
   hrRows.forEach(r => { if (r.n_hr > 0) m.hr[r.activity_id] = { hist: r.hist || {}, best: r.best || {}, mean: r.mean_hr, max: r.max_hr, max30: r.max_30s, n: r.n_hr }; });
   return m;
@@ -151,7 +155,7 @@ function detectMonthBase(vals) {
     if (m < 1 || m > 12 || d > daysIn(y, m)) bad1++;
     if (m > 11 || d > daysIn(y, m + 1)) bad0++;
   });
-  return bad1 > 0 && bad0 === 0 ? 0 : 1;
+  return bad0 > 0 && bad1 === 0 ? 1 : 0; // Lock-in writes JavaScript months (0 = January), so 0 is the default
 }
 function lkDate(v, base) {
   if (v == null || v === '') return null;
@@ -201,11 +205,239 @@ async function loadLockin() {
   const rows = await lk(found.t + '?select=*&' + filter + '&limit=1000');
   const since = addDays(todayISO(), -120);
   const base = LK.monthBase != null ? LK.monthBase : detectMonthBase(rows.map(r => r[col.date]));
-  const entries = rows.map(r => ({ date: lkDate(r[col.date], base), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
+  const entries = rows.map(r => ({ id: r.id, date: lkDate(r[col.date], base), cat: lkCat(col.cat ? r[col.cat] : ''), runType: col.run ? String(r[col.run] || '') : '', rpe: r[col.rpe] !== null && r[col.rpe] !== '' && isNum(Number(r[col.rpe])) ? Number(r[col.rpe]) : null }))
     .filter(e => e.date && e.date >= since);
   if (!rows.length) return { state: 'err', table: found.t, cols: col, msg: 'No rows found for ' + (indexMode ? col.person + ' = ' + LK.idx : '"' + LK.name + '" in column "' + col.person + '"') + '.' };
   if (!entries.length) return { state: 'err', table: found.t, cols: col, msg: 'Found ' + rows.length + ' rows but could not read dates from "' + col.date + '". Example format: ' + String(rows[0][col.date]).slice(0, 24) + '.' };
   return { state: 'ok', table: found.t, cols: col, entries, monthBase: base, monthAuto: LK.monthBase == null };
+}
+
+
+/* ================= Lock-in logging, crew and seasons ================= */
+const PEOPLE = CFG.LOCKIN_PEOPLE || [
+  { name: 'Linus', l: 'L', color: '#007aff' }, { name: 'Tobias', l: 'T', color: '#34c759' }, { name: 'Niklas', l: 'N', color: '#ff9500' },
+  { name: 'Emil', l: 'E', color: '#af52de' }, { name: 'Sebastian', l: 'S', color: '#ff2d55' }, { name: 'Edvin', l: 'Ed', color: '#5ac8fa' },
+  { name: 'Adam', l: 'A', color: '#30b0c7' }, { name: 'Arvid', l: 'Ar', color: '#34c759' }, { name: 'William', l: 'W', color: '#ff6b35' },
+  { name: 'Joakim', l: 'J', color: '#64d2ff' }];
+const ME = () => (LK.idx != null ? LK.idx : 0);
+const lkTable = () => LK.table || (S.model && S.model.lockin && S.model.lockin.table && S.model.lockin.table !== 'demo' ? S.model.lockin.table : 'workouts');
+// Lock-in seasons are 3-month blocks from June 2026. In plain language: Dec-Feb winter, Mar-May spring, Jun-Aug summer, Sep-Nov autumn.
+function seasonOf(iso) { const y = +iso.slice(0, 4), mo = +iso.slice(5, 7); return Math.max(1, Math.floor(((y - 2026) * 12 + (mo - 6)) / 3) + 1); }
+function seasonStart(n) { const t = 5 + 3 * (n - 1); return (2026 + Math.floor(t / 12)) + '-' + pad(t % 12 + 1) + '-01'; }
+function seasonEnd(n) { return addDays(seasonStart(n + 1), -1); }
+function seasonName(n) { const t = 5 + 3 * (n - 1), y = 2026 + Math.floor(t / 12), m0 = t % 12; return m0 === 11 ? 'Winter ' + y + '/' + String(y + 1).slice(2) : (m0 === 2 ? 'Spring ' : m0 === 5 ? 'Summer ' : 'Autumn ') + y; }
+function lkKey(iso) { const base = LK.monthBase === 1 ? 1 : 0; return (+iso.slice(0, 4)) + '-' + (+iso.slice(5, 7) - (base === 1 ? 0 : 1)) + '-' + (+iso.slice(8, 10)); }
+const rpeCol10 = v => (!v ? '#8a8f98' : v <= 3 ? '#34c759' : v <= 5 ? '#0a84ff' : v <= 7 ? '#ff9500' : '#ff3b30');
+const catNames = { gym: 'Gym', run: 'Run', swim: 'Swim', spin: 'Spin', other: 'Other' }, runNames = { long: 'Slow long run', intervals: 'Intervals', speed: 'Speed' };
+const catEmoji = { gym: '🏋️', run: '🏃', swim: '🏊', spin: '🚴', other: '⚡' };
+const catText = c => { const b = String(c || 'other').split(':')[0], sub = String(c || '').split(':')[1]; return (catNames[b] || 'Other') + (sub && runNames[sub] ? ' · ' + runNames[sub] : ''); };
+async function lkReq(path, method, body, prefer) {
+  const h = { apikey: LK.key, 'Content-Type': 'application/json' };
+  if (!LK.key.startsWith('sb_')) h.Authorization = 'Bearer ' + LK.key;
+  if (prefer) h.Prefer = prefer;
+  const r = await fetch(LK.url + '/rest/v1/' + path, { method, headers: h, body: body == null ? undefined : JSON.stringify(body) });
+  if (!r.ok) throw new Error('Lock-in ' + method.toLowerCase() + ' failed (' + r.status + ')');
+  return r.status === 204 ? null : r.json().catch(() => null);
+}
+async function loadCrew() {
+  if (!LK_ON) return { state: 'off' };
+  const cur = seasonOf(todayISO());
+  const rows = await lk(lkTable() + '?select=id,person_index,day_key,rpe,category,season&season=in.(' + Math.max(1, cur - 1) + ',' + cur + ')&limit=5000');
+  return { state: 'ok', rows };
+}
+function crewRows(m) {
+  const C = m && m.crew; if (!C || C.state !== 'ok') return [];
+  if (C._p) return C._p;
+  const base = m.lockin && m.lockin.monthBase != null ? m.lockin.monthBase : detectMonthBase(C.rows.map(r => r.day_key));
+  C._p = C.rows.map(r => { const d = lkDate(r.day_key, base); return d ? { id: r.id, pi: r.person_index, date: d, rpe: r.rpe, cat: r.category || '', season: r.season || seasonOf(d) } : null; }).filter(Boolean);
+  return C._p;
+}
+function crewStats(m, n) {
+  const all = crewRows(m), rows = all.filter(r => r.season === n), today = todayISO();
+  const start = seasonStart(n), end = seasonEnd(n), doneEnd = end < today ? end : addDays(today, -1);
+  const P = PEOPLE.map((p, pi) => ({ ...p, pi, sessions: 0, rpeSum: 0, rpeN: 0, days: new Set(), last7: 0, solo: 0, skipped: 0 }));
+  rows.forEach(r => { const p = P[r.pi]; if (!p) return; p.sessions++; if (isNum(r.rpe)) { p.rpeSum += r.rpe; p.rpeN++; } p.days.add(r.date); });
+  const last7 = []; for (let k = 6; k >= 0; k--) last7.push(addDays(today, -k));
+  const byDate = {}; all.forEach(r => { (byDate[r.date] = byDate[r.date] || new Set()).add(r.pi); });
+  P.forEach(p => { p.last7 = last7.filter(d => byDate[d] && byDate[d].has(p.pi)).length; });
+  for (let d = start; d <= doneEnd; d = addDays(d, 1)) {
+    const who = byDate[d]; if (!who || !who.size) continue;
+    P.forEach(p => { if (who.has(p.pi) && who.size === 1) p.solo++; if (!who.has(p.pi) && p.sessions > 0) p.skipped++; });
+  }
+  const ranked = P.slice().sort((a, b) => b.sessions - a.sessions);
+  return { n, P, ranked, last7, byDate, rank: ranked.findIndex(p => p.pi === ME()) + 1, me: P[ME()] };
+}
+const avatar = (p, size) => '<span style="flex:0 0 ' + size + 'px;width:' + size + 'px;height:' + size + 'px;border-radius:50%;background:' + p.color + '26;color:' + p.color + ';display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:' + Math.round(size * 0.4) + 'px">' + esc(p.l) + '</span>';
+function crewCard(i) {
+  const m = S.model; if (!m.crew || m.crew.state === 'off') return '';
+  if (m.crew.state !== 'ok') return '<div class="card why" style="--i:' + i + '"><h3>Crew</h3>Could not load the Lock-in crew data. ' + esc(m.crew.msg || '') + '</div>';
+  const c = crewStats(m, seasonOf(todayISO())), top = c.ranked.slice(0, 3);
+  return '<div class="card act tap" style="--i:' + i + '" data-open="crew" role="button"><div class="row"><div class="eyebrow">Crew · ' + seasonName(c.n) + '</div><span class="dim">Open ›</span></div><div class="row" style="margin-top:8px;align-items:baseline"><div class="big num">#' + c.rank + '<span class="muted" style="font-size:15px"> of ' + PEOPLE.length + '</span></div><div class="muted">' + c.me.sessions + ' sessions · ' + c.me.last7 + ' of last 7 days</div></div><div style="display:flex;gap:14px;margin-top:12px">' + top.map(p => '<div style="display:flex;align-items:center;gap:8px">' + avatar(p, 30) + '<div><div style="font-weight:700;font-size:13px">' + esc(p.name) + '</div><div class="dim">' + p.sessions + '</div></div></div>').join('') + '</div></div>';
+}
+function sheetCrew() {
+  const m = S.model, cur = seasonOf(todayISO()), n = S.crewSeason || cur, c = crewStats(m, n), max = Math.max(1, c.ranked[0].sessions);
+  const seg = [cur - 1, cur].filter(x => x >= 1).map(x => '<button data-act="crewseason" data-v="' + x + '" class="' + (x === n ? 'on' : '') + '">' + seasonName(x) + '</button>').join('');
+  let h = '<div class="stack"><div class="seggrp">' + seg + '</div>';
+  h += '<div class="card" style="--i:0"><h3>Sessions</h3>' + c.ranked.map((p, k) => '<div style="display:grid;grid-template-columns:22px 30px 1fr 34px;gap:10px;align-items:center;min-height:40px;' + (p.pi === ME() ? 'background:rgba(122,155,255,.12);border-radius:12px;margin:0 -8px;padding:0 8px' : '') + '"><span class="dim num">' + (k + 1) + '</span>' + avatar(p, 30) + '<div><div style="font-weight:700;font-size:13.5px">' + esc(p.name) + '</div><div style="height:5px;border-radius:3px;background:rgba(255,255,255,.08);margin-top:4px"><div style="height:5px;border-radius:3px;width:' + Math.round(p.sessions / max * 100) + '%;background:' + p.color + '"></div></div></div><b class="num" style="text-align:right">' + p.sessions + '</b></div>').join('') + '</div>';
+  h += '<div class="card" style="--i:1"><h3>Last 7 days</h3><div style="display:grid;grid-template-columns:70px repeat(7,minmax(0,1fr));gap:4px;align-items:center;font-size:11px">' + '<span></span>' + c.last7.map(d => '<span class="dim" style="text-align:center">' + DN[dow(d)].slice(0, 2) + '</span>').join('') +
+    c.ranked.map(p => '<span style="font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(p.name) + '</span>' + c.last7.map(d => '<span style="display:flex;justify-content:center"><i style="width:14px;height:14px;border-radius:50%;' + (c.byDate[d] && c.byDate[d].has(p.pi) ? 'background:' + p.color : 'border:1.5px solid rgba(255,255,255,.14)') + '"></i></span>').join('')).join('') + '</div></div>';
+  const me = c.me, avgR = me.rpeN ? (me.rpeSum / me.rpeN).toFixed(1) : '–';
+  h += '<div class="card" style="--i:2"><h3>You this season</h3><div class="stats3"><div><b>' + me.sessions + '</b><span>Sessions</span></div><div><b>' + avgR + '</b><span>Avg RPE</span></div><div><b>' + me.solo + '</b><span>Solo days</span></div></div><div class="muted" style="margin-top:10px">Skipped ' + me.skipped + ' days while someone else trained. Workouts you log in Pulse appear in the Lock-in app for your friends too.</div></div></div>';
+  return { title: 'Crew', html: h };
+}
+
+/* ---------- logging a workout (written to Lock-in, gym details to Pulse) ---------- */
+const LIFTS = {
+  shoulders: ['Overhead press', 'Dumbbell shoulder press', 'Lateral raise', 'Rear delt fly', 'Face pull'],
+  legs: ['Back squat', 'Deadlift', 'Front squat', 'Romanian deadlift', 'Leg press', 'Bulgarian split squat', 'Leg curl', 'Calf raise'],
+  chest: ['Bench press', 'Incline bench press', 'Dumbbell bench press', 'Dips', 'Cable fly'],
+  back: ['Deadlift', 'Weighted pull-up', 'Pull-up', 'Barbell row', 'Lat pulldown', 'Seated cable row'],
+  arms: ['Barbell curl', 'Hammer curl', 'Triceps pushdown', 'Skull crusher', 'Close-grip bench press', 'Farmer carry', 'Dead hang'],
+  abs: ['Hanging leg raise', 'Ab wheel', 'Cable crunch', 'Plank', 'Pallof press'],
+};
+const GROUPS = [['shoulders', 'Shoulders'], ['legs', 'Legs'], ['chest', 'Chest'], ['back', 'Back'], ['arms', 'Arms and grip'], ['abs', 'Abs']];
+function newLog() { return { date: todayISO(), cat: null, sub: null, rpe: null, ex: [], group: null, note: '' }; }
+function myEntriesOn(m, date) { return crewRows(m).filter(r => r.pi === ME() && r.date === date); }
+function syncLogFromDom() {
+  const L = S.log; if (!L) return;
+  L.ex.forEach((e, i) => e.sets.forEach((st, j) => {
+    const kg = $('#lg-kg-' + i + '-' + j), rp = $('#lg-rp-' + i + '-' + j);
+    if (kg) { const v = parseFloat(kg.value.replace(',', '.')); st.kg = isFinite(v) ? v : null; }
+    if (rp) { const v = parseInt(rp.value, 10); st.reps = isFinite(v) ? v : null; }
+  }));
+  const c = $('#lg-custom'); if (c) L.custom = c.value;
+}
+function sheetLog() {
+  if (!S.log) S.log = newLog();
+  const L = S.log, m = S.model, has = myEntriesOn(m, L.date), yd = addDays(todayISO(), -1);
+  let h = '<div class="stack"><div class="card" style="--i:0"><div class="flabel">Date</div><div style="display:flex;gap:8px;align-items:center"><div class="seggrp" style="flex:1"><button data-act="lgday" data-v="' + todayISO() + '" class="' + (L.date === todayISO() ? 'on' : '') + '">Today</button><button data-act="lgday" data-v="' + yd + '" class="' + (L.date === yd ? 'on' : '') + '">Yesterday</button></div><input class="inp" type="date" id="lg-date" value="' + L.date + '" style="width:150px"></div>';
+  if (has.length) h += '<div class="flabel" style="margin-top:14px">Logged on ' + fmtDate(L.date) + '</div>' + has.map(r => '<div class="row" style="min-height:40px;border-bottom:1px solid rgba(255,255,255,.07)"><span>' + (catEmoji[r.cat.split(':')[0]] || '⚡') + ' ' + esc(catText(r.cat)) + (isNum(r.rpe) ? ' · <b style="color:' + rpeCol10(r.rpe) + '">RPE ' + r.rpe + '</b>' : '') + '</span><button class="ibtn" style="width:36px;height:36px" data-act="lgdel" data-id="' + r.id + '" aria-label="Delete">' + ICON.x + '</button></div>').join('');
+  h += '</div><div class="card" style="--i:1"><div class="flabel">Category</div><div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px">' + ['gym', 'run', 'swim', 'spin', 'other'].map(c => '<button data-act="lgcat" data-v="' + c + '" class="logcat' + (L.cat === c ? ' on' : '') + '"><span style="font-size:20px">' + catEmoji[c] + '</span>' + catNames[c] + '</button>').join('') + '</div>';
+  if (L.cat === 'run') h += '<div class="flabel" style="margin-top:14px">Run type (optional)</div><div class="seggrp">' + Object.keys(runNames).map(k => '<button data-act="lgsub" data-v="' + k + '" class="' + (L.sub === k ? 'on' : '') + '">' + runNames[k] + '</button>').join('') + '</div>';
+  h += '<div class="flabel" style="margin-top:14px">RPE 1–10 (optional)</div><div style="display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:4px">' + [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(v => '<button data-act="lgrpe" data-v="' + v + '" class="rpeb" style="' + (L.rpe === v ? 'background:' + rpeCol10(v) + ';color:#fff;border-color:transparent' : '') + '">' + v + '</button>').join('') + '</div></div>';
+  if (L.cat === 'gym') {
+    h += '<div class="card" style="--i:2"><div class="row"><div class="flabel" style="margin:0">Lift details (optional)</div><span class="dim">Feeds strength analysis</span></div><div class="mchips" style="margin-top:10px">' + GROUPS.map(g => '<button class="chip' + (L.group === g[0] ? ' on' : '') + '" data-act="lggroup" data-v="' + g[0] + '">' + g[1] + '</button>').join('') + '</div>';
+    if (L.group) h += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">' + LIFTS[L.group].map(x => '<button class="chip" data-act="lgex" data-g="' + L.group + '" data-v="' + esc(x) + '">+ ' + esc(x) + '</button>').join('') + '</div><div style="display:flex;gap:8px;margin-top:10px"><input class="inp" id="lg-custom" placeholder="Other exercise" value="' + esc(L.custom || '') + '"><button class="btn ghost" style="width:90px;padding:10px" data-act="lgexcustom">Add</button></div>';
+    L.ex.forEach((e, i) => {
+      h += '<div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)"><div class="row"><b>' + esc(e.name) + '</b><button class="ibtn" style="width:36px;height:36px" data-act="lgdelex" data-i="' + i + '" aria-label="Remove exercise">' + ICON.x + '</button></div>' +
+        e.sets.map((st, j) => '<div style="display:grid;grid-template-columns:26px 1fr 1fr 36px;gap:8px;align-items:end;margin-top:6px"><span class="dim num" style="padding-bottom:12px">' + (j + 1) + '</span><label class="flabel" style="margin:0">kg<input class="inp" id="lg-kg-' + i + '-' + j + '" inputmode="decimal" value="' + (isNum(st.kg) ? st.kg : '') + '" style="margin-top:4px"></label><label class="flabel" style="margin:0">Reps<input class="inp" id="lg-rp-' + i + '-' + j + '" inputmode="numeric" value="' + (isNum(st.reps) ? st.reps : '') + '" style="margin-top:4px"></label><button class="ibtn" style="width:36px;height:46px" data-act="lgdelset" data-i="' + i + '" data-j="' + j + '" aria-label="Remove set">−</button></div>').join('') +
+        '<button class="btn ghost" style="margin-top:8px;padding:10px" data-act="lgaddset" data-i="' + i + '">+ Set (copies the last one)</button></div>';
+    });
+    h += '</div>';
+  }
+  h += '<button class="btn" data-act="lgsave">Save workout</button><div class="dim" style="text-align:center">Saved to Lock-in as ' + esc(PEOPLE[ME()] ? PEOPLE[ME()].name : 'you') + ', so your friends see it too. Lift details stay private in Pulse.</div></div>';
+  return { title: 'Log workout', html: h };
+}
+async function saveLog() {
+  syncLogFromDom();
+  const L = S.log, m = S.model; if (!L || !L.cat) { toast('Pick a category'); return; }
+  const cat = L.cat === 'run' && L.sub ? 'run:' + L.sub : L.cat;
+  const ex = L.ex.map(e => ({ group: e.group, name: e.name, sets: e.sets.filter(st => isNum(st.kg) || isNum(st.reps)) })).filter(e => e.sets.length);
+  let id = Date.now(), warn = '';
+  if (S.source !== 'demo') {
+    if (!LK_ON) { toast('Lock-in is not set up in config.js'); return; }
+    try { const res = await lkReq(lkTable(), 'POST', { person_index: ME(), day_key: lkKey(L.date), rpe: L.rpe || null, category: cat, season: seasonOf(L.date) }, 'return=representation'); id = res && res[0] ? res[0].id : id; }
+    catch (e) { toast(e.message); return; }
+    if (ex.length) { try { await restWrite('training_log', 'POST', [{ day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex }], 'return=minimal'); } catch (e) { warn = ' Lift details failed: ' + e.message; } }
+  }
+  if (m.crew && m.crew.state === 'ok') { m.crew.rows.push({ id, person_index: ME(), day_key: lkKey(L.date), rpe: L.rpe || null, category: cat, season: seasonOf(L.date) }); m.crew._p = null; }
+  if (m.lockin && m.lockin.state === 'ok') m.lockin.entries.push({ id, date: L.date, cat: lkCat(cat), runType: L.sub || '', rpe: L.rpe || null });
+  if (ex.length && !warn) (m.tlog = m.tlog || []).push({ day: L.date, lockin_id: id, category: cat, rpe: L.rpe || null, exercises: ex });
+  if (S.source !== 'demo') store.set('model', m);
+  S.log = null; closeSheet(); setModel(m, S.source); toast(warn ? 'Saved to Lock-in.' + warn : 'Workout saved');
+}
+async function deleteLog(id) {
+  const m = S.model;
+  if (S.source !== 'demo') {
+    try { await lkReq(lkTable() + '?id=eq.' + id, 'DELETE', null, 'return=minimal'); } catch (e) { toast(e.message); return; }
+    restWrite('training_log?lockin_id=eq.' + id, 'DELETE', null).catch(() => {});
+  }
+  if (m.crew && m.crew.rows) { m.crew.rows = m.crew.rows.filter(r => String(r.id) !== String(id)); m.crew._p = null; }
+  if (m.lockin && m.lockin.entries) m.lockin.entries = m.lockin.entries.filter(e => String(e.id) !== String(id));
+  if (m.tlog) m.tlog = m.tlog.filter(t => String(t.lockin_id) !== String(id));
+  if (S.source !== 'demo') store.set('model', m);
+  setModel(m, S.source); refreshSheet(); toast('Deleted');
+}
+function logAct(a, t) {
+  const L = S.log || (S.log = newLog());
+  syncLogFromDom();
+  if (a === 'lgday') L.date = t.dataset.v;
+  else if (a === 'lgcat') { L.cat = t.dataset.v; if (L.cat !== 'run') L.sub = null; }
+  else if (a === 'lgsub') L.sub = L.sub === t.dataset.v ? null : t.dataset.v;
+  else if (a === 'lgrpe') L.rpe = L.rpe === +t.dataset.v ? null : +t.dataset.v;
+  else if (a === 'lggroup') L.group = L.group === t.dataset.v ? null : t.dataset.v;
+  else if (a === 'lgex') L.ex.push({ group: t.dataset.g, name: t.dataset.v, sets: [{ kg: null, reps: null }] });
+  else if (a === 'lgexcustom') { const n = (L.custom || '').trim(); if (n) { L.ex.push({ group: L.group || 'other', name: n, sets: [{ kg: null, reps: null }] }); L.custom = ''; } }
+  else if (a === 'lgaddset') { const e = L.ex[+t.dataset.i]; const last = e.sets[e.sets.length - 1] || {}; e.sets.push({ kg: last.kg, reps: last.reps }); }
+  else if (a === 'lgdelset') { const e = L.ex[+t.dataset.i]; e.sets.splice(+t.dataset.j, 1); if (!e.sets.length) L.ex.splice(+t.dataset.i, 1); }
+  else if (a === 'lgdelex') L.ex.splice(+t.dataset.i, 1);
+  else if (a === 'lgsave') { saveLog(); return; }
+  else if (a === 'lgdel') { deleteLog(t.dataset.id); return; }
+  refreshSheet();
+}
+
+/* ---------- strength targets from the lift log ---------- */
+const TARGETS = CFG.LIFT_TARGETS || [{ name: 'Deadlift', kg: 250 }, { name: 'Bench press', kg: 120 }, { name: 'Overhead press', kg: 80 }, { name: 'Back squat', kg: null }];
+const e1rm = (kg, reps) => (!isNum(kg) || !isNum(reps) || reps < 1 || reps > 12 ? null : reps === 1 ? kg : kg * (1 + reps / 30));
+function bestLift(m, name, since) {
+  let b = null;
+  (m.tlog || []).filter(t => !since || t.day >= since).forEach(t => (t.exercises || []).filter(e => e.name === name).forEach(e => e.sets.forEach(st => { const v = e1rm(st.kg, st.reps); if (v && (!b || v > b.e1)) b = { e1: v, kg: st.kg, reps: st.reps, day: t.day }; })));
+  return b;
+}
+function liftCard() {
+  const m = S.model, since = addDays(todayISO(), -120), any = (m.tlog || []).length;
+  let h = '<div class="card" style="--i:1.7"><h3>Strength targets · February</h3>';
+  if (!any) return h + '<div class="muted">Log a gym session with lift details (the + button, then Gym) and your estimated maxes appear here against your February targets.</div></div>';
+  h += TARGETS.map(tg => { const b = bestLift(m, tg.name, since), pct = b && tg.kg ? clamp(b.e1 / tg.kg * 100, 2, 100) : 0;
+    return '<div style="margin-top:10px"><div class="row"><b>' + esc(tg.name) + '</b><span class="num">' + (b ? Math.round(b.e1) + ' kg' : '–') + (tg.kg ? '<span class="dim"> / ' + tg.kg + '</span>' : '') + '</span></div>' + (tg.kg ? '<div class="bar" style="margin:6px 0 2px"><i style="width:' + pct + '%"></i></div>' : '') + '<div class="dim">' + (b ? 'From ' + b.kg + ' kg × ' + b.reps + ' on ' + fmtDate(b.day) + (tg.kg ? ' · ' + Math.max(0, Math.round(tg.kg - b.e1)) + ' kg to go' : '') : 'No sets logged yet') + '</div></div>'; }).join('');
+  const recent = (m.tlog || []).slice(-3).reverse();
+  if (recent.length) h += '<div class="hr"></div><div class="flabel">Recent lift sessions</div>' + recent.map(t => '<div class="muted" style="margin-top:6px"><b style="color:var(--txt)">' + fmtDate(t.day) + '</b> · ' + t.exercises.map(e => esc(e.name) + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ')).join(' · ') + '</div>').join('');
+  return h + '<div class="dim" style="margin-top:10px">Estimated with the Epley formula from sets of 12 reps or fewer. A real max needs a test day.</div></div>';
+}
+
+/* ---------- export for Claude (no AI calls: you paste the file into a chat) ---------- */
+const GOALS = CFG.GOALS || ['Stockholm Half Marathon under 1:40', '5 km under 20:00', 'Tough Viking Stockholm in August', 'Lidingöloppet', 'February strength records: deadlift 250 kg, bench press 120 kg, overhead press 80 kg, all-out maxes on the other lifts', 'After February: leaner, more grip strength and mobility, summer shape'];
+function exportMarkdown() {
+  const m = S.model, ev = S.ev, set = zsel(), B = set.bounds, L = [], days = m.days.slice(-60);
+  const f = v => (isNum(v) ? String(Math.round(v * 10) / 10) : '');
+  L.push('# Pulse export · ' + todayISO(), '', 'Personal training and recovery data from Pulse: Garmin Forerunner 55 (sleep, resting HR, Body Battery, stress, workouts with per-second heart rate), Lock-in Tracker (session RPE), and manual logs. Please review it as a coach: what is working, what limits progress toward the goals, and what to change in the next 2 to 4 weeks. Say where the data is too thin to conclude.', '');
+  L.push('## Goals', ...GOALS.map(g => '- ' + g), '- Trains by feel; sessions focus on the core lift of the day or general strength and hypertrophy; running builds toward the race goals.', '');
+  L.push('## Settings', '- Heart rate zones: ' + set.name + ' (' + set.note + ')' + (B ? ': ' + ZNAME.map((n, i) => 'Z' + (i + 1) + ' ' + zoneRange(i, B)).join(', ') : ''), '- Max HR ' + MAXHR + ', resting HR ' + RESTHR + ', threshold estimate ' + LTHR, '- Phase: ' + phaseInfo(todayISO()).p.name + ' · season ' + seasonName(seasonOf(todayISO())), '');
+  if (ev) L.push('## Today', '- Verdict: ' + (ev.tier ? TIERS[ev.tier].name : 'calibrating') + ' · ' + ev.reason, '- Suggested session: ' + prescribe(ev, m).head + ' (' + prescribe(ev, m).short + ')', '');
+  L.push('## Daily data (last ' + days.length + ' days)', '', '| Date | Resting HR | Sleep h | Deep min | REM min | Bedtime | BB peak | Stress | Sleep breaths/min | HR load | Sessions | Lock-in RPE |', '|---|---|---|---|---|---|---|---|---|---|---|---|');
+  days.forEach(d => { const s = d.sleep || {}, acts = m.acts.filter(a => a.date === d.date), rp = ((m.lockin && m.lockin.entries) || []).filter(e => e.date === d.date && isNum(e.rpe));
+    L.push('| ' + d.date + ' | ' + f(d.rhr) + ' | ' + (s.total ? f(s.total / 3600) : '') + ' | ' + (s.deep ? Math.round(s.deep / 60) : '') + ' | ' + (s.rem ? Math.round(s.rem / 60) : '') + ' | ' + (isNum(s.bedMin) ? fmtClock(s.bedMin) : '') + ' | ' + f(d.bbMax) + ' | ' + f(d.stress) + ' | ' + f(s.resp) + ' | ' + (m.loadBy[d.date] || '') + ' | ' + acts.map(a => actLabel(a) + ' ' + Math.round((a.dur || 0) / 60) + 'min').join('; ') + ' | ' + rp.map(e => e.cat + ' ' + e.rpe).join('; ') + ' |'); });
+  L.push('', '## Workouts (last 60 days, zone minutes Z1..Z5 with the zones above)', '');
+  m.acts.filter(a => a.date >= addDays(todayISO(), -60)).slice().reverse().forEach(a => { const h = m.hr && m.hr[a.id], rs = rpeOf(m, a.id);
+    L.push('- ' + a.date + ' · ' + actLabel(a) + ' · ' + Math.round((a.dur || 0) / 60) + ' min' + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + ' · avg HR ' + f(a.avgHr) + ', max ' + f(a.maxHr) + ' · zones ' + a.zones.map(z => Math.round(z / 60)).join('/') + ' min · load ' + a.load + (rs ? ' · RPE ' + rs.entry.rpe : '') + (h && h.best && h.best['1200'] ? ' · best 20 min HR ' + Math.round(h.best['1200']) : '')); });
+  if ((m.tlog || []).length) { L.push('', '## Lift log', ''); m.tlog.slice(-40).forEach(t => L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + t.exercises.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; '))); }
+  if ((m.body || []).length) { L.push('', '## Body measurements', ''); m.body.slice(-20).forEach(r => L.push('- ' + r.day + ': ' + [isNum(r.weight_kg) ? r.weight_kg + ' kg' : '', isNum(r.bodyfat_pct) ? r.bodyfat_pct + '% fat' : ''].filter(Boolean).concat(Object.keys(r.c || {}).map(k => k + ' ' + r.c[k] + ' cm')).join(', '))); }
+  if (m.crew && m.crew.state === 'ok') { const c = crewStats(m, seasonOf(todayISO())); L.push('', '## Crew (' + seasonName(c.n) + ')', '- Rank ' + c.rank + ' of ' + PEOPLE.length + ', ' + c.me.sessions + ' sessions, ' + c.me.last7 + ' of the last 7 days trained'); }
+  return L.join('\n') + '\n';
+}
+function downloadExport() {
+  const blob = new Blob([exportMarkdown()], { type: 'text/markdown' }), a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = 'pulse-export-' + todayISO() + '.md'; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  toast('Export downloaded');
+}
+async function copyExport() {
+  const txt = exportMarkdown();
+  try { await navigator.clipboard.writeText(txt); toast('Copied. Paste it into a chat with Claude'); }
+  catch (e) { const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); toast('Copied'); } catch (e2) { toast('Copy failed, use Download'); } ta.remove(); }
+}
+
+/* ---------- phone or web layout ---------- */
+function applyLayout() { const pref = store.get('layout') || 'auto'; document.body.classList.toggle('web', pref === 'web' || (pref === 'auto' && window.innerWidth >= 1000)); }
+window.addEventListener('resize', applyLayout);
+function prefsCard() {
+  const lay = store.get('layout') || 'auto';
+  return '<div class="card"><h3>Layout</h3><div class="seggrp">' + [['auto', 'Auto'], ['phone', 'Phone'], ['web', 'Web']].map(o => '<button data-act="layout" data-v="' + o[0] + '" class="' + (lay === o[0] ? 'on' : '') + '">' + o[1] + '</button>').join('') + '</div><div class="dim" style="margin-top:8px">Web spreads the cards over a wide screen with a side menu. Auto picks web on screens 1000 px or wider.</div></div>' +
+    '<div class="card"><h3>Export for Claude</h3><div class="muted">A Markdown file with your goals, the last 60 days of recovery data, workouts with zones, lift log, body measurements and crew stats. Paste or attach it in a chat with Claude for an in-depth review. No AI runs inside the app.</div><div style="display:flex;gap:8px;margin-top:12px"><button class="btn" data-act="exportmd">Download</button><button class="btn ghost" data-act="copymd">Copy</button></div></div>';
+}
+function sourcesCard() {
+  const m = S.model; if (!m) return '';
+  const lastAct = m.acts[0] ? fmtDate(m.acts[0].date) : '–', rows = crewRows(m).filter(r => r.pi === ME()).length;
+  return '<div class="card"><h3>Sources</h3><div class="kv"><span class="dim">Garmin</span><b>' + m.days.length + ' days · last workout ' + lastAct + '</b><span class="dim">Heart rate files</span><b>' + Object.keys(m.hr || {}).length + ' sessions</b><span class="dim">Lock-in</span><b>' + (m.crew && m.crew.state === 'ok' ? rows + ' of your entries this and last season' : 'not connected') + '</b><span class="dim">Lift log</span><b>' + (m.tlog || []).length + ' sessions</b><span class="dim">Body log</span><b>' + (m.body || []).length + ' entries</b><span class="dim">Whoop</span><b>not connected yet</b></div></div>';
 }
 
 /* ---------- RPE: match to Garmin sessions, regression, scorecard ---------- */
@@ -512,7 +744,13 @@ function demoModel(tier) {
   }
   entries.push({ date: addDays(today, -3), cat: 'gym', runType: '', rpe: 6 });
   const mm = buildModel(rows, acts);
-  mm.lockin = { state: 'ok', table: 'demo', cols: {}, entries };
+  mm.lockin = { state: 'ok', table: 'demo', cols: {}, entries: entries.map((e, k) => Object.assign({ id: 'd' + k }, e)), monthBase: 0 };
+  const crow = [], zkey = iso => (+iso.slice(0, 4)) + '-' + (+iso.slice(5, 7) - 1) + '-' + (+iso.slice(8, 10)), prob = [0, .62, .48, .55, .3, .4, .22, .5, .35, .12];
+  mm.lockin.entries.forEach(e => crow.push({ id: e.id, person_index: 0, day_key: zkey(e.date), rpe: e.rpe, category: e.cat === 'run' ? 'run:long' : e.cat, season: seasonOf(e.date) }));
+  for (let k = 45; k >= 0; k--) { const dd = addDays(today, -k); for (let p = 1; p < 10; p++) if (rnd() < prob[p]) crow.push({ id: 'c' + k + '_' + p, person_index: p, day_key: zkey(dd), rpe: Math.round(4 + rnd() * 5), category: rnd() < .55 ? 'gym' : 'run', season: seasonOf(dd) }); }
+  mm.crew = { state: 'ok', rows: crow };
+  mm.tlog = [];
+  for (let k = 40; k >= 1; k -= 5) { const dd = addDays(today, -k), t = (40 - k) / 40; mm.tlog.push({ day: dd, lockin_id: 'l' + k, category: 'gym', rpe: 8, exercises: [{ group: 'legs', name: 'Deadlift', sets: [{ kg: Math.round(200 + t * 15), reps: 3 }, { kg: Math.round(200 + t * 15), reps: 3 }] }, { group: 'chest', name: 'Bench press', sets: [{ kg: Math.round(95 + t * 7.5), reps: 5 }, { kg: Math.round(95 + t * 7.5), reps: 4 }] }, { group: 'shoulders', name: 'Overhead press', sets: [{ kg: Math.round(57 + t * 5), reps: 5 }] }] }); }
   mm.body = [];
   for (let w = 9; w >= 0; w--) { const dd = addDays(today, -7 * w), t = 9 - w; mm.body.push({ day: dd, weight_kg: +(81.6 + t * 0.15 + g() * 0.15).toFixed(1), bodyfat_pct: +(14.6 + t * 0.03 + g() * 0.2).toFixed(1), height_cm: 181, c: { neck: 38, shoulders: +(121 + t * 0.1).toFixed(1), chest: +(100 + t * 0.2).toFixed(1), waist: +(82 + t * 0.05 + g() * 0.2).toFixed(1), hips: 98, bicepL: +(35.6 + t * 0.08).toFixed(1), bicepR: +(36 + t * 0.08).toFixed(1), thighL: +(58 + t * 0.12).toFixed(1), thighR: +(58.4 + t * 0.12).toFixed(1), calfL: 38, calfR: 38.2 }, source: 'manual' }); }
   mm.hr = {};
@@ -785,6 +1023,7 @@ const ICON = {
   today: IC('<path d="M3 12h4l2-6 4 12 2-6h6"/>'),
   heart: IC('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>'),
   moon: IC('<path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/>'),
+  plus: IC('<path d="M12 5v14M5 12h14"/>'),
   plan: IC('<rect x="3.5" y="5" width="17" height="15" rx="3"/><path d="M8 3v4M16 3v4M3.5 10h17"/>'),
   bolt: IC('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
   refresh: IC('<path d="M20 11a8 8 0 0 0-14.5-3.5M4 4v4h4M4 13a8 8 0 0 0 14.5 3.5M20 20v-4h-4"/>'),
@@ -838,7 +1077,7 @@ function header(title, sub) {
   let b = '';
   if (S.source === 'demo') b += '<div class="banner demo">Demo data. Nothing here is real.</div>';
   if (S.err) b += '<div class="banner">Could not refresh (' + esc(S.err) + '). Showing saved data.</div>';
-  return '<div class="top"><div><h1>' + esc(title === 'greet' ? g : title) + '</h1><small>' + esc(sub) + '</small></div><div class="acts"><button class="ibtn' + (S.loading ? ' spin' : '') + '" data-act="refresh" aria-label="Refresh">' + ICON.refresh + '</button><button class="ibtn" data-open="settings" aria-label="Settings">' + ICON.gear + '</button></div></div>' + b;
+  return '<div class="top"><div><h1>' + esc(title === 'greet' ? g : title) + '</h1><small>' + esc(sub) + '</small></div><div class="acts"><button class="ibtn plus" data-act="openlog" aria-label="Log workout">' + ICON.plus + '</button><button class="ibtn' + (S.loading ? ' spin' : '') + '" data-act="refresh" aria-label="Refresh">' + ICON.refresh + '</button><button class="ibtn" data-open="settings" aria-label="Settings">' + ICON.gear + '</button></div></div>' + b;
 }
 const syncText = () => { const d = new Date(S.model.built); return 'synced ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
 const seriesFor = (key, n) => { const def = SIGK[key], get = def.base ? def.base : d => def.val(d, null); return S.model.days.slice(Math.max(0, S.i - n + 1), S.i + 1).map(get); };
@@ -895,6 +1134,7 @@ function viewToday() {
   h += '<div class="card sug" style="--i:3;--tr:155,123,255"><div class="ico">🧠</div><div><b>Focus: ' + (F ? F.name : '–') + '</b><p>' + (F ? F.body : 'Needs a night of sleep and a Body Battery reading.') + '</p></div></div></div>';
   h += '<div class="grid2">' + tile('rhr', 4) + tile('sleep', 5) + tile('bb', 6) + tile('stress', 7) + '</div>';
   h += intensityCard(7.5);
+  h += crewCard(7.6);
   // load
   const w = ev.week, items = []; for (let k = 13; k >= 0; k--) { const dt = addDays(ev.day.date, -k); items.push({ label: String(parseInt(dt.slice(8), 10)), v: m.loadBy[dt] || 0, tip: fmtDay(dt), cur: dt === ev.day.date }); }
   h += '<div class="card act tap" style="--i:8" data-tab="training" role="button"><div class="row"><div class="eyebrow">Training load · this week</div><span class="dim">Details ›</span></div><div class="row" style="margin-top:8px;align-items:baseline"><div class="big num">' + w.done + '</div><div class="muted">' + (w.target ? 'typical week ' + w.target : 'typical week unlocks after 2 full weeks') + '</div></div>' +
@@ -959,6 +1199,7 @@ function viewTraining() {
   h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
   h += '<div class="card" style="--i:1.5"><h3>Intensity · endurance</h3>' + (function () { const zs = zoneStats(m, ev.day.date); return zoneRows(zs.d28) + '<div style="height:12px"></div>' + zoneChart(zs.weeks) + '<div style="margin-top:10px">' + zoneInsights(zs).map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>'; })() + '</div>';
   h += calibCard();
+  h += liftCard();
   h += rpeCard();
   const vo = m.days.filter(d => isNum(d.vo2));
   if (vo.length >= 2) h += '<div class="card" style="--i:2"><div class="row"><div><div class="eyebrow">VO₂ max</div><div class="big num" style="margin-top:6px">' + vo[vo.length - 1].vo2 + '</div></div><div style="width:150px">' + spark(vo.map(d => d.vo2), { color: '#34f5c5' }) + '</div></div></div>';
@@ -1024,13 +1265,13 @@ function lockinCard() {
 function sheetSettings() {
   const demo = S.source === 'demo';
   const seg = ['push', 'normal', 'ease', 'recover', 'calib'].map(k => '<button data-act="demotier" data-v="' + k + '" class="' + (S.demo === k ? 'on' : '') + '">' + ({ push: 'Push', normal: 'Steady', ease: 'Ease', recover: 'Recover', calib: 'New' }[k]) + '</button>').join('');
-  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + phaseCard() + bodyCard() + zoneSetCard() + lockinCard() +
+  return { title: 'Settings', html: '<div class="stack"><div class="card"><div class="kv"><span class="dim">Account</span><b>' + esc(demo ? 'Demo mode' : (auth.s && auth.s.email) || 'Signed in') + '</b><span class="dim">Data</span><b>' + esc(S.source === 'cache' ? 'Saved copy' : S.source === 'demo' ? 'Synthetic' : 'Live from your Supabase') + '</b>' + (S.model ? '<span class="dim">Updated</span><b>' + syncText().replace('synced ', '') + '</b><span class="dim">Days loaded</span><b>' + S.model.days.length + '</b>' : '') + '</div></div>' + prefsCard() + phaseCard() + bodyCard() + zoneSetCard() + sourcesCard() + lockinCard() +
     (demo ? '<div class="card"><h3>Preview a state</h3><div class="seggrp">' + seg + '</div></div>' : '') +
     '<button class="btn" data-act="refresh">Refresh now</button>' + (demo ? '' : '<button class="btn ghost" data-act="clearcache">Clear saved copy</button>') + '<button class="btn ghost" data-act="signout">' + (demo ? 'Exit demo' : 'Sign out') + '</button>' +
     '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
 }
 function buildSheet(key) {
-  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
+  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key === 'log' ? sheetLog() : key === 'crew' ? sheetCrew() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
 }
 function refreshSheet() {
   if (!S.sheet) return; const o = buildSheet(S.sheet), sh = $('#sheet'); if (!o || !sh) return;
@@ -1065,9 +1306,9 @@ const bAvg = (r, a, b) => { const x = r.c && r.c[a], y = r.c && r.c[b]; return i
 const BODY_ROWS = [['Weight', 'kg', r => r.weight_kg], ['Body fat', '%', r => r.bodyfat_pct], ['Waist', 'cm', r => r.c && r.c.waist], ['Chest', 'cm', r => r.c && r.c.chest], ['Shoulders', 'cm', r => r.c && r.c.shoulders], ['Biceps', 'cm', r => bAvg(r, 'bicepL', 'bicepR')], ['Forearm', 'cm', r => bAvg(r, 'forearmL', 'forearmR')], ['Thigh', 'cm', r => bAvg(r, 'thighL', 'thighR')], ['Calf', 'cm', r => bAvg(r, 'calfL', 'calfR')]];
 function lastTwo(rows, g) { const v = rows.map(r => ({ d: r.day, x: g(r) })).filter(o => isNum(o.x)); return v.length ? { cur: v[v.length - 1], prev: v.length > 1 ? v[v.length - 2] : null } : null; }
 async function restWrite(path, method, body, prefer) {
-  const go = async () => fetch(BASE + '/rest/v1/' + path, { method, headers: { apikey: KEY, Authorization: 'Bearer ' + (await auth.token()), 'Content-Type': 'application/json', Prefer: prefer || 'return=minimal' }, body: JSON.stringify(body) });
+  const go = async () => fetch(BASE + '/rest/v1/' + path, { method, headers: { apikey: KEY, Authorization: 'Bearer ' + (await auth.token()), 'Content-Type': 'application/json', Prefer: prefer || 'return=minimal' }, body: body == null ? undefined : JSON.stringify(body) });
   let r = await go(); if (r.status === 401) { await auth.refresh(); r = await go(); }
-  if (!r.ok) throw new Error('Save failed (' + r.status + ')' + (r.status === 404 ? ': run schema_body.sql in Supabase' : r.status === 403 || r.status === 401 ? ': check the access policy' : ''));
+  if (!r.ok) throw new Error('Save failed (' + r.status + ')' + (r.status === 404 ? ': a table is missing, run the matching schema file in Supabase' : r.status === 403 || r.status === 401 ? ': check the access policy' : ''));
 }
 
 /* ---------- body trend charts ---------- */
@@ -1240,7 +1481,7 @@ function phaseCheck(m, ph) {
 }
 function viewPlan() {
   const m = S.model, ev = S.ev, pw = planWeek(m, ev), ph = phaseInfo(todayISO()), cap = ev.tier ? CAP[ev.tier] : ['Unknown', 'Your verdict is still calibrating.'], bb = ev.day;
-  let h = header('Plan', ph.p.name + (ph.p.id === 'strength' ? ' · ' + ph.daysLeft + ' days left' : '')) + '<div class="stack">';
+  let h = header('Plan', seasonName(seasonOf(todayISO())) + ' · ' + ph.p.name + (ph.p.id === 'strength' ? ' · ' + ph.daysLeft + ' days left' : '')) + '<div class="stack">';
   h += '<div class="card" style="--i:1"><div class="row"><div class="eyebrow">Capacity today</div><span class="chip" style="padding:4px 10px">' + (ev.tier ? TIERS[ev.tier].name : 'Learning') + '</span></div><div class="big" style="margin:8px 0 4px">' + cap[0] + '</div><div class="muted">' + cap[1] + '</div><div class="stats3"><div><b>' + (isNum(bb.bbNow) && bb.date === todayISO() ? Math.round(bb.bbNow) : '–') + '</b><span>Battery now</span></div><div><b>' + (isNum(bb.bbMax) ? Math.round(bb.bbMax) : '–') + '</b><span>Peak</span></div><div><b>' + pw.wk.done + '</b><span>Load this week</span></div></div>' +
     '<div class="muted" style="margin-top:10px">' + (pw.wk.target ? 'Typical week ' + pw.wk.target + '. ' + (pw.pace == null ? '' : pw.pace > 1.3 ? 'You are ahead of your usual pace.' : pw.pace < 0.6 ? 'You are behind your usual pace, so there is room for a quality session.' : 'You are on your usual pace.') : 'Your typical week appears after about two full weeks of training.') + '</div></div>';
   h += '<div class="card" style="--i:2"><h3>This week</h3>' + pw.days.map(d => dayRow(d)).join('') + '</div>';
@@ -1305,6 +1546,12 @@ function act(a, t) {
   else if (a === 'demotier') { S.demo = t.dataset.v; setModel(demoModel(S.demo), 'demo'); refreshSheet(); }
   else if (a === 'zoneset') { store.set('zoneset', t.dataset.v); setModel(S.model, S.source); refreshSheet(); }
   else if (a === 'savebody') saveBody();
+  else if (a === 'openlog') { S.log = newLog(); openSheet('log'); }
+  else if (a.indexOf('lg') === 0) logAct(a, t);
+  else if (a === 'crewseason') { S.crewSeason = +t.dataset.v; refreshSheet(); }
+  else if (a === 'layout') { store.set('layout', t.dataset.v); applyLayout(); renderView(); refreshSheet(); }
+  else if (a === 'exportmd') downloadExport();
+  else if (a === 'copymd') copyExport();
   else if (a === 'bodymetric') { S.bodyMetric = t.dataset.v; refreshSheet(); }
   else if (a === 'estbf') estimateBF();
   else if (a === 'clearcache') { store.del('model'); toast('Saved copy cleared'); }
@@ -1318,6 +1565,7 @@ document.addEventListener('change', e => {
   const t = e.target; if (!t) return;
   if (t.dataset && t.dataset.pref && t.value) { store.set(t.dataset.pref, t.value); if (S.model && S.ev) renderView(); toast('Saved'); }
   if (t.id === 'bm-sex') store.set('sex', t.value);
+  if (t.id === 'lg-date' && t.value && S.log) { syncLogFromDom(); S.log.date = t.value; refreshSheet(); }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && S.mode === 'login' && e.target.id === 'pw') doLogin(); });
 window.addEventListener('popstate', () => { if (S.sheet) closeSheet(true); });
@@ -1341,6 +1589,7 @@ document.addEventListener('touchmove', e => { if (e.touches && e.touches.length 
 
 /* ================= boot ================= */
 function boot() {
+  applyLayout();
   const q = new URLSearchParams(location.search);
   if (q.has('demo')) { startDemo(q.get('demo') || 'ease'); return; }
   if (!LIVE_OK || !auth.s) { renderLogin(); return; }
