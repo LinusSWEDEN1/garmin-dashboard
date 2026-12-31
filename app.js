@@ -295,8 +295,8 @@ const LIFTS = {
   arms: ['Barbell curl', 'Hammer curl', 'Triceps pushdown', 'Skull crusher', 'Close-grip bench press', 'Farmer carry', 'Dead hang'],
   abs: ['Hanging leg raise', 'Ab wheel', 'Cable crunch', 'Plank', 'Pallof press'],
 };
-const GROUPS = [['shoulders', 'Shoulders'], ['legs', 'Legs'], ['chest', 'Chest'], ['back', 'Back'], ['arms', 'Arms and grip'], ['abs', 'Abs']];
-function newLog() { return { date: todayISO(), cat: null, sub: null, rpe: null, ex: [], group: null, note: '' }; }
+const GROUPS = [['shoulders', 'Shoulders'], ['chest', 'Chest'], ['back', 'Back'], ['legs', 'Legs'], ['arms', 'Arms'], ['grip', 'Grip'], ['abs', 'Abs'], ['full', 'Full body']];
+function newLog() { return { date: todayISO(), cat: null, sub: null, rpe: null, ex: [], group: null, note: '', st: [], q: '', sq: '' }; }
 function myEntriesOn(m, date) { return crewRows(m).filter(r => r.pi === ME() && r.date === date); }
 function syncLogFromDom() {
   const L = S.log; if (!L) return;
@@ -316,14 +316,23 @@ function sheetLog() {
   if (L.cat === 'run') h += '<div class="flabel" style="margin-top:14px">Run type (optional)</div><div class="seggrp">' + Object.keys(runNames).map(k => '<button data-act="lgsub" data-v="' + k + '" class="' + (L.sub === k ? 'on' : '') + '">' + runNames[k] + '</button>').join('') + '</div>';
   h += '<div class="flabel" style="margin-top:14px">RPE 1–10 (optional)</div><div style="display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:4px">' + [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(v => '<button data-act="lgrpe" data-v="' + v + '" class="rpeb" style="' + (L.rpe === v ? 'background:' + rpeCol10(v) + ';color:#fff;border-color:transparent' : '') + '">' + v + '</button>').join('') + '</div></div>';
   if (L.cat === 'gym') {
-    h += '<div class="card" style="--i:2"><div class="row"><div class="flabel" style="margin:0">Lift details (optional)</div><span class="dim">Feeds strength analysis</span></div><div class="mchips" style="margin-top:10px">' + GROUPS.map(g => '<button class="chip' + (L.group === g[0] ? ' on' : '') + '" data-act="lggroup" data-v="' + g[0] + '">' + g[1] + '</button>').join('') + '</div>';
-    if (L.group) h += '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">' + LIFTS[L.group].map(x => '<button class="chip" data-act="lgex" data-g="' + L.group + '" data-v="' + esc(x) + '">+ ' + esc(x) + '</button>').join('') + '</div><div style="display:flex;gap:8px;margin-top:10px"><input class="inp" id="lg-custom" placeholder="Other exercise" value="' + esc(L.custom || '') + '"><button class="btn ghost" style="width:90px;padding:10px" data-act="lgexcustom">Add</button></div>';
+    const used = {}; (m.tlog || []).forEach(t => (t.exercises || []).forEach(e => { if (e.kind !== 'stretch') used[e.name] = (used[e.name] || 0) + 1; }));
+    const pool = L.group ? LIB[L.group] : Object.keys(used).sort((x, y) => used[y] - used[x]).concat(ALLEX.filter(x => !used[x]));
+    h += '<div class="card" style="--i:2"><div class="row"><div class="flabel" style="margin:0">Lift details (optional)</div><span class="dim">Feeds strength analysis</span></div>' +
+      '<input class="inp" id="lg-search" placeholder="Search ' + ALLEX.length + ' exercises" autocomplete="off" value="' + esc(L.q || '') + '" style="margin-top:10px">' +
+      '<div class="mchips" style="margin-top:8px"><button class="chip' + (!L.group ? ' on' : '') + '" data-act="lggroup" data-v="">All</button>' + GROUPS.map(g => '<button class="chip' + (L.group === g[0] ? ' on' : '') + '" data-act="lggroup" data-v="' + g[0] + '">' + g[1] + '</button>').join('') + '</div>' +
+      '<div id="lg-exlist" class="exlist">' + pool.map(x => '<button data-name="' + esc(x) + '" data-act="lgex" data-g="' + (EXGROUP[x] || L.group || 'other') + '" data-v="' + esc(x) + '">' + esc(x) + (used[x] ? '<span class="dim"> · ' + used[x] + '×</span>' : '') + '</button>').join('') + '<div class="none" style="display:none;padding:8px"><button class="btn ghost" style="padding:10px" data-act="lgexcustom">Add the exercise you typed</button></div></div>';
     L.ex.forEach((e, i) => {
       h += '<div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08)"><div class="row"><b>' + esc(e.name) + '</b><button class="ibtn" style="width:36px;height:36px" data-act="lgdelex" data-i="' + i + '" aria-label="Remove exercise">' + ICON.x + '</button></div>' +
         e.sets.map((st, j) => '<div style="display:grid;grid-template-columns:26px 1fr 1fr 36px;gap:8px;align-items:end;margin-top:6px"><span class="dim num" style="padding-bottom:12px">' + (j + 1) + '</span><label class="flabel" style="margin:0">kg<input class="inp" id="lg-kg-' + i + '-' + j + '" inputmode="decimal" value="' + (isNum(st.kg) ? st.kg : '') + '" style="margin-top:4px"></label><label class="flabel" style="margin:0">Reps<input class="inp" id="lg-rp-' + i + '-' + j + '" inputmode="numeric" value="' + (isNum(st.reps) ? st.reps : '') + '" style="margin-top:4px"></label><button class="ibtn" style="width:36px;height:46px" data-act="lgdelset" data-i="' + i + '" data-j="' + j + '" aria-label="Remove set">−</button></div>').join('') +
         '<button class="btn ghost" style="margin-top:8px;padding:10px" data-act="lgaddset" data-i="' + i + '">+ Set (copies the last one)</button></div>';
     });
     h += '</div>';
+  }
+  if (L.cat) {
+    const sug = suggestStretches(m, L);
+    h += '<div class="card" style="--i:3"><div class="row"><div class="flabel" style="margin:0">Stretches (optional)</div><span class="dim">' + (L.st.length ? L.st.length + ' selected' : 'Suggested for you') + '</span></div><div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:10px">' + sug.concat(L.st.filter(x => !sug.includes(x))).map(x => '<button class="chip' + (L.st.includes(x) ? ' on' : '') + '" data-act="lgstretch" data-v="' + esc(x) + '">' + (L.st.includes(x) ? '✓ ' : '+ ') + esc(x) + '</button>').join('') + '</div>' +
+      '<input class="inp" id="lg-ssearch" placeholder="Search all stretches" autocomplete="off" value="' + esc(L.sq || '') + '" style="margin-top:10px"><div id="lg-stlist" class="exlist" style="max-height:160px">' + STRETCHES.map(x => '<button data-name="' + esc(x[0]) + '" data-act="lgstretch" data-v="' + esc(x[0]) + '">' + (L.st.includes(x[0]) ? '✓ ' : '') + esc(x[0]) + '<span class="dim"> · ' + MUSCLES[x[1]] + '</span></button>').join('') + '<div class="none muted" style="display:none;padding:8px">No stretch matches.</div></div><div class="dim" style="margin-top:8px">Hold each about 30 seconds, twice per side. Suggestions follow this session and the muscles that need rest.</div></div>';
   }
   h += '<button class="btn" data-act="lgsave">Save workout</button><div class="dim" style="text-align:center">Saved to Lock-in as ' + esc(PEOPLE[ME()] ? PEOPLE[ME()].name : 'you') + ', so your friends see it too. Lift details stay private in Pulse.</div></div>';
   return { title: 'Log workout', html: h };
@@ -332,7 +341,7 @@ async function saveLog() {
   syncLogFromDom();
   const L = S.log, m = S.model; if (!L || !L.cat) { toast('Pick a category'); return; }
   const cat = L.cat === 'run' && L.sub ? 'run:' + L.sub : L.cat;
-  const ex = L.ex.map(e => ({ group: e.group, name: e.name, sets: e.sets.filter(st => isNum(st.kg) || isNum(st.reps)) })).filter(e => e.sets.length);
+  const ex = L.ex.map(e => ({ group: e.group, name: e.name, sets: e.sets.filter(st => isNum(st.kg) || isNum(st.reps)) })).filter(e => e.sets.length).concat(L.st.map(n => ({ kind: 'stretch', group: 'mobility', name: n, sets: [] })));
   let id = Date.now(), warn = '';
   if (S.source !== 'demo') {
     if (!LK_ON) { toast('Lock-in is not set up in config.js'); return; }
@@ -365,9 +374,10 @@ function logAct(a, t) {
   else if (a === 'lgcat') { L.cat = t.dataset.v; if (L.cat !== 'run') L.sub = null; }
   else if (a === 'lgsub') L.sub = L.sub === t.dataset.v ? null : t.dataset.v;
   else if (a === 'lgrpe') L.rpe = L.rpe === +t.dataset.v ? null : +t.dataset.v;
-  else if (a === 'lggroup') L.group = L.group === t.dataset.v ? null : t.dataset.v;
-  else if (a === 'lgex') L.ex.push({ group: t.dataset.g, name: t.dataset.v, sets: [{ kg: null, reps: null }] });
-  else if (a === 'lgexcustom') { const n = (L.custom || '').trim(); if (n) { L.ex.push({ group: L.group || 'other', name: n, sets: [{ kg: null, reps: null }] }); L.custom = ''; } }
+  else if (a === 'lggroup') { L.group = t.dataset.v ? (L.group === t.dataset.v ? null : t.dataset.v) : null; L.q = ''; }
+  else if (a === 'lgstretch') { const n = t.dataset.v, k = L.st.indexOf(n); if (k >= 0) L.st.splice(k, 1); else L.st.push(n); }
+  else if (a === 'lgex') { L.ex.push({ group: t.dataset.g, name: t.dataset.v, sets: [{ kg: null, reps: null }] }); L.q = ''; }
+  else if (a === 'lgexcustom') { const n = (L.q || L.custom || '').trim(); if (n) { L.ex.push({ group: L.group || 'other', name: n.charAt(0).toUpperCase() + n.slice(1), sets: [{ kg: null, reps: null }] }); L.q = ''; L.custom = ''; } }
   else if (a === 'lgaddset') { const e = L.ex[+t.dataset.i]; const last = e.sets[e.sets.length - 1] || {}; e.sets.push({ kg: last.kg, reps: last.reps }); }
   else if (a === 'lgdelset') { const e = L.ex[+t.dataset.i]; e.sets.splice(+t.dataset.j, 1); if (!e.sets.length) L.ex.splice(+t.dataset.i, 1); }
   else if (a === 'lgdelex') L.ex.splice(+t.dataset.i, 1);
@@ -386,22 +396,282 @@ function bestLift(m, name, since) {
 }
 function liftCard() {
   const m = S.model, since = addDays(todayISO(), -120), any = (m.tlog || []).length;
-  let h = '<div class="card" style="--i:1.7"><h3>Strength targets · February</h3>';
+  let h = '<div class="card" style="--i:1.7"><h3>Winter targets · February records</h3>';
   if (!any) return h + '<div class="muted">Log a gym session with lift details (the + button, then Gym) and your estimated maxes appear here against your February targets.</div></div>';
   h += TARGETS.map(tg => { const b = bestLift(m, tg.name, since), pct = b && tg.kg ? clamp(b.e1 / tg.kg * 100, 2, 100) : 0;
     return '<div style="margin-top:10px"><div class="row"><b>' + esc(tg.name) + '</b><span class="num">' + (b ? Math.round(b.e1) + ' kg' : '–') + (tg.kg ? '<span class="dim"> / ' + tg.kg + '</span>' : '') + '</span></div>' + (tg.kg ? '<div class="bar" style="margin:6px 0 2px"><i style="width:' + pct + '%"></i></div>' : '') + '<div class="dim">' + (b ? 'From ' + b.kg + ' kg × ' + b.reps + ' on ' + fmtDate(b.day) + (tg.kg ? ' · ' + Math.max(0, Math.round(tg.kg - b.e1)) + ' kg to go' : '') : 'No sets logged yet') + '</div></div>'; }).join('');
   const recent = (m.tlog || []).slice(-3).reverse();
-  if (recent.length) h += '<div class="hr"></div><div class="flabel">Recent lift sessions</div>' + recent.map(t => '<div class="muted" style="margin-top:6px"><b style="color:var(--txt)">' + fmtDate(t.day) + '</b> · ' + t.exercises.map(e => esc(e.name) + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ')).join(' · ') + '</div>').join('');
+  if (recent.length) h += '<div class="hr"></div><div class="flabel">Recent lift sessions</div>' + recent.map(t => '<div class="muted" style="margin-top:6px"><b style="color:var(--txt)">' + fmtDate(t.day) + '</b> · ' + t.exercises.filter(e => e.kind !== 'stretch').map(e => esc(e.name) + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ')).join(' · ') + '</div>').join('');
   return h + '<div class="dim" style="margin-top:10px">Estimated with the Epley formula from sets of 12 reps or fewer. A real max needs a test day.</div></div>';
 }
 
+
+/* ================= muscle readiness (green = rested, red = rest needed) ================= */
+const MUSCLES = { shoulders: 'Shoulders', chest: 'Chest', upperback: 'Upper back', lowerback: 'Lower back', biceps: 'Biceps', triceps: 'Triceps', forearms: 'Forearms and grip', abs: 'Abs', glutes: 'Glutes', quads: 'Quads', hamstrings: 'Hamstrings', calves: 'Calves' };
+const BIGM = { chest: 1, upperback: 1, lowerback: 1, glutes: 1, quads: 1, hamstrings: 1 };
+const EXMAP = {
+  'Overhead press': { shoulders: 1, triceps: .6, upperback: .3, abs: .2 }, 'Dumbbell shoulder press': { shoulders: 1, triceps: .5 }, 'Lateral raise': { shoulders: 1 }, 'Rear delt fly': { shoulders: .8, upperback: .5 }, 'Face pull': { shoulders: .6, upperback: .6 },
+  'Back squat': { quads: 1, glutes: .8, lowerback: .4, hamstrings: .3, abs: .2 }, 'Deadlift': { hamstrings: 1, glutes: 1, lowerback: 1, quads: .4, upperback: .6, forearms: .6 }, 'Front squat': { quads: 1, glutes: .6, abs: .3, upperback: .3 },
+  'Romanian deadlift': { hamstrings: 1, glutes: .8, lowerback: .7, forearms: .4 }, 'Leg press': { quads: 1, glutes: .6 }, 'Bulgarian split squat': { quads: 1, glutes: .8 }, 'Leg curl': { hamstrings: 1 }, 'Calf raise': { calves: 1 },
+  'Bench press': { chest: 1, triceps: .6, shoulders: .5 }, 'Incline bench press': { chest: .9, shoulders: .7, triceps: .5 }, 'Dumbbell bench press': { chest: 1, triceps: .5, shoulders: .5 }, 'Dips': { chest: .8, triceps: .9, shoulders: .4 }, 'Cable fly': { chest: 1 },
+  'Weighted pull-up': { upperback: 1, biceps: .6, forearms: .4 }, 'Pull-up': { upperback: 1, biceps: .6, forearms: .4 }, 'Barbell row': { upperback: 1, biceps: .5, lowerback: .4, forearms: .3 }, 'Lat pulldown': { upperback: 1, biceps: .5 }, 'Seated cable row': { upperback: 1, biceps: .5 },
+  'Barbell curl': { biceps: 1, forearms: .4 }, 'Hammer curl': { biceps: .8, forearms: .7 }, 'Triceps pushdown': { triceps: 1 }, 'Skull crusher': { triceps: 1 }, 'Close-grip bench press': { triceps: 1, chest: .6, shoulders: .3 }, 'Farmer carry': { forearms: 1, upperback: .5, abs: .4 }, 'Dead hang': { forearms: 1, upperback: .3 },
+  'Hanging leg raise': { abs: 1, forearms: .3 }, 'Ab wheel': { abs: 1 }, 'Cable crunch': { abs: 1 }, 'Plank': { abs: .8 }, 'Pallof press': { abs: .8 },
+};
+const GROUPMAP = { shoulders: { shoulders: 1, triceps: .3 }, legs: { quads: 1, glutes: .7, hamstrings: .6 }, chest: { chest: 1, triceps: .4 }, back: { upperback: 1, biceps: .4 }, arms: { biceps: .8, triceps: .8, forearms: .5 }, abs: { abs: 1 } };
+function muscleState(m) {
+  const now = Date.now(), out = {}, slow = S.ev && (S.ev.tier === 'ease' || S.ev.tier === 'recover') ? 1.25 : 1;
+  Object.keys(MUSCLES).forEach(k => { out[k] = { f: 0, src: [] }; });
+  const tau = k => (BIGM[k] ? 40 : 28) * slow;
+  const add = (k, amt, when, label) => { const h = (now - when) / 36e5; if (!out[k] || h < -1 || h > 168) return; const v = amt * Math.exp(-Math.max(0, h) / tau(k)); out[k].f += v; out[k].src.push({ label, h: Math.max(0, h), v }); };
+  (m.tlog || []).forEach(t => { const when = Date.parse(t.day + 'T18:00:00'), sr = isNum(t.rpe) ? t.rpe : 7.5; (t.exercises || []).filter(e => e.kind !== 'stretch').forEach(e => { const map = exMuscles(e), stim = e.sets.length * (0.5 + sr / 20); Object.keys(map).forEach(k => add(k, stim * map[k], when, e.name)); }); });
+  m.acts.filter(a => /run/.test(a.type || '')).forEach(a => { const when = Date.parse(String(a.start).replace(' ', 'T')) || Date.parse(a.date + 'T12:00:00'), stim = (a.dur || 0) / 900 + (a.zones[3] + a.zones[4]) / 300; [['quads', .6], ['calves', .8], ['hamstrings', .5], ['glutes', .4]].forEach(x => add(x[0], stim * x[1], when, actLabel(a))); });
+  Object.keys(out).forEach(k => { const o = out[k]; o.level = clamp((o.f - 1.5) / 4.5, 0, 1); o.hours = o.f > 1.5 ? Math.round(tau(k) * Math.log(o.f / 1.5)) : 0; });
+  return out;
+}
+function levelRGB(l) { const g = [43, 212, 125], a = [255, 194, 75], r = [255, 77, 77], mix = (p, q, t) => p.map((v, i) => Math.round(v + (q[i] - v) * t)); return l <= 0.5 ? mix(g, a, l / 0.5) : mix(a, r, (l - 0.5) / 0.5); }
+const levelWord = l => (l >= 0.66 ? 'Rest needed' : l >= 0.25 ? 'Recovering' : 'Rested');
+const BODY3D = [ // x, y, z, radius x, y, z, muscle (null = neutral body)
+  [0, 163, 0, 9, 11, 10, null], [0, 149, 0, 5.5, 7, 5.5, null], [0, 144, -2, 13, 5, 6, 'upperback'], [0, 122, 0, 15, 22, 9.5, null],
+  [8.5, 130, 5.5, 9, 7, 4.5, 'chest'], [-8.5, 130, 5.5, 9, 7, 4.5, 'chest'], [0, 110, 6, 8.5, 13, 4.2, 'abs'],
+  [9.5, 124, -5, 9.5, 14, 4.5, 'upperback'], [-9.5, 124, -5, 9.5, 14, 4.5, 'upperback'], [0, 104, -6, 8.5, 8, 3.8, 'lowerback'],
+  [0, 95, 0, 14, 9, 9, null], [6.5, 91, -5.5, 7.5, 8.5, 6, 'glutes'], [-6.5, 91, -5.5, 7.5, 8.5, 6, 'glutes'],
+  [18.5, 138, 0, 6.5, 7, 6.5, 'shoulders'], [-18.5, 138, 0, 6.5, 7, 6.5, 'shoulders'],
+  [21, 121, 2, 4.3, 9.5, 4.3, 'biceps'], [-21, 121, 2, 4.3, 9.5, 4.3, 'biceps'], [21, 121, -2, 4.5, 10, 4.5, 'triceps'], [-21, 121, -2, 4.5, 10, 4.5, 'triceps'],
+  [21.5, 109, 0, 3.6, 3.6, 3.6, null], [-21.5, 109, 0, 3.6, 3.6, 3.6, null], [22.5, 98, 1, 3.6, 10, 3.6, 'forearms'], [-22.5, 98, 1, 3.6, 10, 3.6, 'forearms'],
+  [23, 84, 1.5, 2.8, 5, 2.2, null], [-23, 84, 1.5, 2.8, 5, 2.2, null],
+  [8, 70, 2.5, 6.6, 16, 5.8, 'quads'], [-8, 70, 2.5, 6.6, 16, 5.8, 'quads'], [8, 70, -2.5, 6.2, 15.5, 5.4, 'hamstrings'], [-8, 70, -2.5, 6.2, 15.5, 5.4, 'hamstrings'],
+  [8, 53, 0.5, 4.6, 4.6, 4.6, null], [-8, 53, 0.5, 4.6, 4.6, 4.6, null], [8, 40, -1.8, 4.6, 10.5, 4.8, 'calves'], [-8, 40, -1.8, 4.6, 10.5, 4.8, 'calves'],
+  [8, 40, 1.8, 3.4, 11, 3.4, null], [-8, 40, 1.8, 3.4, 11, 3.4, null], [8, 26, 3, 3.4, 2.4, 7, null], [-8, 26, 3, 3.4, 2.4, 7, null]];
+// Ray-cast renderer: every pixel finds the nearest ellipsoid, so overlaps are always drawn in the right order.
+function initBody3D(cv) {
+  const st = muscleState(S.model), dpr = Math.min(2, window.devicePixelRatio || 1), W = cv.clientWidth || 320, H = cv.clientHeight || 360;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); const ctx = cv.getContext('2d');
+  const RS = 0.75, w = Math.max(80, Math.round(W * dpr * RS)), h = Math.max(80, Math.round(H * dpr * RS));
+  const off = document.createElement('canvas'); off.width = w; off.height = h; const octx = off.getContext('2d'), img = octx.createImageData(w, h), px = img.data;
+  const zb = new Float32Array(w * h), ib = new Int16Array(w * h), kpx = 0.9 * h / 162, reduced = matchMedia('(prefers-reduced-motion:reduce)').matches;
+  const cols = BODY3D.map(p => (p[6] ? levelRGB(st[p[6]].level) : [52, 61, 86]));
+  let yaw = 0.5, pitch = 0.05, sel = null, auto = !reduced, t0 = performance.now(), down = null, moved = 0, queued = false;
+  function render() {
+    queued = false;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    // body -> view: rotate about the vertical axis (yaw), then tilt (pitch)
+    const toView = (x, y, z) => { const x1 = x * cy + z * sy, z1 = -x * sy + z * cy; return [x1, y * cp - z1 * sp, y * sp + z1 * cp]; };
+    const toBody = (x, y, z) => { const y1 = y * cp + z * sp, z1 = -y * sp + z * cp; return [x * cy - z1 * sy, y1, x * sy + z1 * cy]; };
+    const d = toBody(0, 0, -1), Lv = [-0.42, 0.58, 0.7], Ll = Math.hypot(...Lv), L = toBody(Lv[0] / Ll, Lv[1] / Ll, Lv[2] / Ll), V = toBody(0, 0, 1);
+    const Hh = [L[0] + V[0], L[1] + V[1], L[2] + V[2]], Hl = Math.hypot(...Hh); Hh[0] /= Hl; Hh[1] /= Hl; Hh[2] /= Hl;
+    zb.fill(-1e9); ib.fill(-1); px.fill(0);
+    BODY3D.forEach((e, ei) => {
+      const c = [e[0], e[1] - 95, e[2]], r = [e[3], e[4], e[5]], vc = toView(c[0], c[1], c[2]), rb = Math.max(r[0], r[1], r[2]) * kpx + 1;
+      const sx = w / 2 + vc[0] * kpx, syy = h / 2 - vc[1] * kpx, i0 = Math.max(0, Math.floor(sx - rb)), i1 = Math.min(w - 1, Math.ceil(sx + rb)), j0 = Math.max(0, Math.floor(syy - rb)), j1 = Math.min(h - 1, Math.ceil(syy + rb));
+      const base = cols[ei], boost = e[6] && e[6] === sel ? 1.22 : 1;
+      const dd0 = d[0] / r[0], dd1 = d[1] / r[1], dd2 = d[2] / r[2], a = dd0 * dd0 + dd1 * dd1 + dd2 * dd2;
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const X = (i + 0.5 - w / 2) / kpx, Y = (h / 2 - j - 0.5) / kpx, o = toBody(X, Y, 400);
+        const q0 = (o[0] - c[0]) / r[0], q1 = (o[1] - c[1]) / r[1], q2 = (o[2] - c[2]) / r[2];
+        const b = 2 * (q0 * dd0 + q1 * dd1 + q2 * dd2), cc = q0 * q0 + q1 * q1 + q2 * q2 - 1, disc = b * b - 4 * a * cc; if (disc < 0) continue;
+        const t = (-b - Math.sqrt(disc)) / (2 * a), z = 400 - t, p = j * w + i; if (z <= zb[p]) continue;
+        zb[p] = z; ib[p] = ei;
+        const hx = o[0] + t * d[0] - c[0], hy = o[1] + t * d[1] - c[1], hz = o[2] + t * d[2] - c[2];
+        let nx = hx / (r[0] * r[0]), ny = hy / (r[1] * r[1]), nz = hz / (r[2] * r[2]); const nl = Math.hypot(nx, ny, nz) || 1; nx /= nl; ny /= nl; nz /= nl;
+        const dif = Math.max(0, nx * L[0] + ny * L[1] + nz * L[2]), spec = Math.pow(Math.max(0, nx * Hh[0] + ny * Hh[1] + nz * Hh[2]), 28), rim = Math.pow(1 - Math.max(0, nx * V[0] + ny * V[1] + nz * V[2]), 2.6);
+        const k4 = p * 4, sh = (0.26 + 0.74 * dif) * boost;
+        px[k4] = Math.min(255, base[0] * sh + 255 * spec * 0.32 + base[0] * rim * 0.35); px[k4 + 1] = Math.min(255, base[1] * sh + 255 * spec * 0.32 + base[1] * rim * 0.35); px[k4 + 2] = Math.min(255, base[2] * sh + 255 * spec * 0.32 + base[2] * rim * 0.35); px[k4 + 3] = 255;
+      }
+    });
+    octx.putImageData(img, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+    const g = ctx.createRadialGradient(cv.width / 2, cv.height * 0.93, 4, cv.width / 2, cv.height * 0.93, cv.width * 0.22); g.addColorStop(0, 'rgba(0,0,0,.45)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(cv.width / 2, cv.height * 0.93, cv.width * 0.22, cv.height * 0.03, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.drawImage(off, 0, 0, cv.width, cv.height);
+  }
+  const ask = () => { if (!queued) { queued = true; requestAnimationFrame(render); } };
+  function info() { const el = cv.parentNode && cv.parentNode.querySelector('.mm-info'); if (!el) return; if (!sel) { el.innerHTML = 'Tap a muscle to see what loaded it and when it is ready.'; return; } const o = st[sel], srcs = o.src.slice().sort((a, b) => b.v - a.v).slice(0, 3); el.innerHTML = '<b style="color:rgb(' + levelRGB(o.level).join(',') + ')">' + MUSCLES[sel] + ' · ' + levelWord(o.level) + '</b><br>' + (o.hours ? 'Ready in about ' + o.hours + ' h. ' : 'Ready to train. ') + (srcs.length ? 'Loaded by ' + srcs.map(x => esc(x.label) + ' ' + Math.round(x.h) + ' h ago').join(', ') + '.' : 'No recent load logged.'); }
+  cv.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; moved = 0; auto = false; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointermove', e => { if (!down) return; const dx = e.clientX - down[0], dy = e.clientY - down[1]; moved += Math.abs(dx) + Math.abs(dy); yaw += dx * 0.012; pitch = clamp(pitch + dy * 0.006, -0.45, 0.45); down = [e.clientX, e.clientY]; ask(); });
+  cv.addEventListener('pointerup', e => {
+    if (down && moved < 6) { const rc = cv.getBoundingClientRect(), i = Math.floor((e.clientX - rc.left) / rc.width * w), j = Math.floor((e.clientY - rc.top) / rc.height * h), ei = i >= 0 && j >= 0 && i < w && j < h ? ib[j * w + i] : -1, mus = ei >= 0 ? BODY3D[ei][6] : null; sel = mus && mus !== sel ? mus : null; info(); ask(); }
+    down = null;
+  });
+  function frame(t) { if (!cv.isConnected || !auto) return; yaw += 0.01; if (t - t0 > 16000) auto = false; render(); requestAnimationFrame(frame); }
+  render(); info(); if (auto) requestAnimationFrame(frame);
+}
+function muscleCard() {
+  const m = S.model, st = muscleState(m), keys = Object.keys(MUSCLES);
+  const groups = [['Push', ['chest', 'shoulders', 'triceps']], ['Pull', ['upperback', 'biceps', 'forearms']], ['Legs', ['quads', 'hamstrings', 'glutes', 'calves']], ['Core', ['abs', 'lowerback']]].map(g => ({ n: g[0], l: avg(g[1].map(x => st[x].level)) })).sort((a, b) => a.l - b.l);
+  const need = keys.filter(x => st[x].level >= 0.66).sort((a, b) => st[b].level - st[a].level), rec = keys.filter(x => st[x].level >= 0.25 && st[x].level < 0.66);
+  const best = groups[0].l < 0.15 && groups[groups.length - 1].l < 0.15 ? 'Anything: every muscle group is rested' : groups[0].n + ' (most recovered)';
+  const chip = x => '<span class="chip" style="padding:5px 10px"><i class="dot" style="background:rgb(' + levelRGB(st[x].level).join(',') + ')"></i>' + MUSCLES[x] + (st[x].hours ? ' · ' + st[x].hours + ' h' : '') + '</span>';
+  return '<div class="card" style="--i:1.65"><div class="row"><h3 style="margin:0">Muscle readiness</h3><span class="dim">Drag to rotate, tap a muscle</span></div><div style="position:relative"><canvas data-body3d role="img" aria-label="Rotatable body showing muscle readiness: green rested, red rest needed" style="width:100%;height:360px;display:block;touch-action:none;margin-top:6px"></canvas><div class="mm-info muted" style="min-height:40px;margin-top:6px"></div></div>' +
+    '<div class="legend"><span><i style="background:rgb(43,212,125)"></i>Rested</span><span><i style="background:rgb(255,194,75)"></i>Recovering</span><span><i style="background:rgb(255,77,77)"></i>Rest needed</span></div>' +
+    '<div class="ins"><span>🎯</span><div>Best to train today: <b style="color:var(--txt)">' + best + '</b></div></div>' +
+    (function () { const sugg = suggestStretches(m, null).slice(0, 4), wk = (m.tlog || []).filter(t => t.day >= weekStart(todayISO()) && (t.exercises || []).some(e => e.kind === 'stretch')).length; return '<div class="ins"><span>🧘</span><div>Stretches today: ' + sugg.map(esc).join(', ') + '. Stretching logged on ' + wk + ' day' + (wk === 1 ? '' : 's') + ' this week.</div></div>'; })() +
+    (need.length ? '<div class="flabel" style="margin-top:10px">Rest needed</div><div class="chips" style="justify-content:flex-start">' + need.map(chip).join('') + '</div>' : '') +
+    (rec.length ? '<div class="flabel" style="margin-top:10px">Recovering</div><div class="chips" style="justify-content:flex-start">' + rec.map(chip).join('') + '</div>' : '') +
+    '<div class="dim" style="margin-top:10px">Estimated from your lift log (sets, RPE and which muscles each exercise uses) and your runs. Recovery takes about 40 h for big muscles and 28 h for small ones, longer when your verdict says ease off. Sessions logged without lift details do not count here.</div></div>';
+}
+
+/* ---------- lift progress ---------- */
+function liftSessions(m, name) { const out = []; (m.tlog || []).forEach(t => (t.exercises || []).filter(e => e.name === name).forEach(e => { const b = Math.max(...e.sets.map(st => e1rm(st.kg, st.reps) || 0)); if (b > 0) out.push({ day: t.day, e1: b }); })); return out.sort((a, b) => (a.day < b.day ? -1 : 1)); }
+function liftProgressCard() {
+  const m = S.model; if (!(m.tlog || []).length) return '';
+  const names = Array.from(new Set((m.tlog || []).flatMap(t => (t.exercises || []).filter(e => e.kind !== 'stretch').map(e => e.name)))).map(n => ({ n, s: liftSessions(m, n) })).filter(x => x.s.length).sort((a, b) => (b.s[b.s.length - 1].day > a.s[a.s.length - 1].day ? 1 : -1)).slice(0, 6);
+  const ws = weekStart(todayISO()), sets = {}; Object.keys(MUSCLES).forEach(k => { sets[k] = 0; });
+  (m.tlog || []).filter(t => t.day >= ws).forEach(t => (t.exercises || []).filter(e => e.kind !== 'stretch').forEach(e => { const map = exMuscles(e); Object.keys(map).forEach(k => { if (map[k] >= 0.8) sets[k] += e.sets.length; }); }));
+  let h = '<div class="card" style="--i:1.66"><h3>Lift progress</h3>' + names.map(x => { const last = x.s[x.s.length - 1], pr = x.s.length > 1 && last.e1 >= Math.max(...x.s.map(y => y.e1)); return '<div class="row" style="min-height:44px;border-bottom:1px solid rgba(255,255,255,.06)"><div><b>' + esc(x.n) + '</b>' + (pr ? ' <span class="delta up" style="margin:0 0 0 6px">PR</span>' : '') + '<div class="dim">' + x.s.length + ' sessions · last ' + fmtDate(last.day) + '</div></div><div style="display:flex;align-items:center;gap:10px"><div style="width:90px">' + spark(x.s.slice(-10).map(y => y.e1), { color: '#7a9bff' }) + '</div><b class="num">' + Math.round(last.e1) + '</b></div></div>'; }).join('');
+  const shown = Object.keys(MUSCLES).filter(k => sets[k] > 0);
+  h += '<div class="flabel" style="margin-top:14px">Hard sets this week (main muscle only)</div>' + (shown.length ? shown.map(k => '<div style="margin-top:6px"><div class="row"><span style="font-size:13px">' + MUSCLES[k] + '</span><span class="dim">' + sets[k] + ' of 10–20</span></div><div class="bar" style="margin:4px 0 0"><i style="width:' + clamp(sets[k] / 20 * 100, 3, 100) + '%;' + (sets[k] < 10 ? 'background:#5a6890;box-shadow:none' : '') + '"></i></div></div>').join('') : '<div class="dim">No lift details logged this week yet.</div>');
+  return h + '<div class="dim" style="margin-top:10px">Numbers are estimated maxes (Epley). 10 to 20 hard sets per muscle per week is a common range for muscle growth.</div></div>';
+}
+
+/* ---------- capabilities: six scores from your logs or direct tests ---------- */
+const scaleLin = (v, pts) => { if (!isNum(v)) return null; const p = pts.slice().sort((a, b) => a[0] - b[0]); if (v <= p[0][0]) return p[0][1]; if (v >= p[p.length - 1][0]) return p[p.length - 1][1]; for (let i = 1; i < p.length; i++) if (v <= p[i][0]) { const t = (v - p[i - 1][0]) / (p[i][0] - p[i - 1][0]); return Math.round(p[i - 1][1] + t * (p[i][1] - p[i - 1][1])); } return null; };
+function lastVal(rows, g, until) { const r = rows.filter(x => (!until || x.day <= until) && isNum(g(x))); return r.length ? { v: g(r[r.length - 1]), day: r[r.length - 1].day } : null; }
+const fmtMS = s => Math.floor(s / 60) + ':' + pad(Math.round(s % 60));
+function capScores(m, until) {
+  const body = (m.body || []).slice().sort((a, b) => (a.day < b.day ? -1 : 1)), bw = lastVal(body, r => r.weight_kg, until), since = until ? addDays(until, -120) : addDays(todayISO(), -120);
+  const tl = { tlog: (m.tlog || []).filter(t => !until || t.day <= until) };
+  const lifts = ['Back squat', 'Bench press', 'Deadlift'].map(n => bestLift(tl, n, since)).filter(Boolean);
+  const ratio = bw && lifts.length >= 2 ? lifts.reduce((t, b) => t + b.e1, 0) * 3 / lifts.length / bw.v : null;
+  const grip = lastVal(body, r => r.c && r.c.t_grip, until), hang = lastVal(body, r => r.c && r.c.t_hang, until), run5 = lastVal(body, r => r.c && r.c.t_5k, until), reach = lastVal(body, r => r.c && r.c.t_reach, until), bf = lastVal(body, r => r.bodyfat_pct, until);
+  const vo = m.days.filter(d => isNum(d.vo2) && (!until || d.date <= until)).slice(-1)[0], female = store.get('sex') === 'female';
+  const gS = Math.max(scaleLin(grip && grip.v, [[35, 20], [45, 40], [55, 60], [65, 80], [75, 100]]) || 0, scaleLin(hang && hang.v, [[20, 20], [45, 45], [60, 60], [90, 85], [120, 100]]) || 0) || null;
+  return [
+    { k: 'Strength', s: scaleLin(ratio, [[3, 20], [4, 45], [5, 65], [6, 85], [7, 100]]), raw: ratio ? 'squat, bench and deadlift ' + ratio.toFixed(2) + ' × body weight' : 'needs body weight and two of squat, bench, deadlift' },
+    { k: 'Grip', s: gS, raw: grip || hang ? [grip ? grip.v + ' kg grip' : '', hang ? hang.v + ' s hang' : ''].filter(Boolean).join(' · ') : 'add a grip or dead hang test' },
+    { k: 'Aerobic', s: scaleLin(vo && vo.vo2, [[35, 20], [42, 40], [50, 65], [55, 80], [62, 100]]), raw: vo ? 'VO₂ max ' + vo.vo2 + ' (Garmin)' : 'needs a Garmin VO₂ max' },
+    { k: 'Running', s: scaleLin(run5 && run5.v, [[1080, 100], [1200, 85], [1380, 65], [1560, 45], [1800, 25]]), raw: run5 ? '5 km in ' + fmtMS(run5.v) : 'add a 5 km time' },
+    { k: 'Mobility', s: scaleLin(reach && reach.v, [[-10, 15], [0, 40], [10, 65], [20, 90], [25, 100]]), raw: reach ? 'sit and reach ' + (reach.v > 0 ? '+' : '') + reach.v + ' cm' : 'add a sit and reach test' },
+    { k: 'Body comp', s: scaleLin(bf && bf.v, female ? [[16, 100], [20, 85], [24, 70], [30, 45], [35, 25]] : [[8, 100], [12, 85], [15, 70], [20, 45], [25, 25]]), raw: bf ? bf.v + '% body fat' : 'add body fat in Body metrics' },
+  ];
+}
+function capRadar(now, before) {
+  const cx = 160, cy = 132, R = 96, pt = (i, v) => { const a = -Math.PI / 2 + i * Math.PI / 3; return [cx + R * v / 100 * Math.cos(a), cy + R * v / 100 * Math.sin(a)]; };
+  let s = '<svg viewBox="0 0 320 264" role="img" aria-label="Capability radar">';
+  [25, 50, 75, 100].forEach(l => { s += '<polygon points="' + [0, 1, 2, 3, 4, 5].map(i => pt(i, l).map(v => v.toFixed(1)).join(',')).join(' ') + '" fill="none" stroke="rgba(255,255,255,.08)"/>'; });
+  [0, 1, 2, 3, 4, 5].forEach(i => { const e = pt(i, 100); s += '<line x1="' + cx + '" y1="' + cy + '" x2="' + e[0].toFixed(1) + '" y2="' + e[1].toFixed(1) + '" stroke="rgba(255,255,255,.08)"/>'; });
+  if (before && before.some(x => isNum(x.s))) s += '<polygon points="' + before.map((x, i) => pt(i, x.s || 0).map(v => v.toFixed(1)).join(',')).join(' ') + '" fill="none" stroke="rgba(255,255,255,.4)" stroke-dasharray="4 4"/>';
+  s += '<polygon points="' + now.map((x, i) => pt(i, x.s || 0).map(v => v.toFixed(1)).join(',')).join(' ') + '" fill="rgba(122,155,255,.25)" stroke="#7a9bff" stroke-width="2" stroke-linejoin="round"/>';
+  now.forEach((x, i) => { const p = pt(i, 116), anc = Math.abs(p[0] - cx) < 10 ? 'middle' : p[0] > cx ? 'start' : 'end'; s += '<text class="ax" x="' + p[0].toFixed(1) + '" y="' + (p[1] + 4).toFixed(1) + '" text-anchor="' + anc + '" style="font-size:11px;fill:' + (isNum(x.s) ? '#d8deee' : 'rgba(214,222,255,.4)') + '">' + x.k + (isNum(x.s) ? ' ' + x.s : '') + '</text>'; });
+  return s + '</svg>';
+}
+function capsCard() {
+  const m = S.model, now = capScores(m), have = now.filter(x => isNum(x.s)).length;
+  return '<div class="card act tap" style="--i:1.67" data-open="caps" role="button"><div class="row"><h3 style="margin:0">Capabilities</h3><span class="dim">' + have + ' of 6 scored · Add tests ›</span></div><div style="margin-top:6px">' + capRadar(now, capScores(m, addDays(todayISO(), -56))) + '</div><div class="dim">Scores run 0 to 100 on a personal scale tuned to your goals (a 5 km in 20:00 scores 85). Dashed line: 8 weeks ago.</div></div>';
+}
+function sheetCaps() {
+  const m = S.model, now = capScores(m), body = (m.body || []), lc = (body[body.length - 1] || {}).c || {};
+  const inp = (id, label, ph) => '<div><div class="flabel">' + label + '</div><input class="inp" id="cp-' + id + '" inputmode="decimal" placeholder="' + esc(ph == null ? '' : ph) + '"></div>';
+  return { title: 'Capabilities', html: '<div class="stack"><div class="card">' + capRadar(now, capScores(m, addDays(todayISO(), -56))) + now.map(x => '<div class="row" style="min-height:38px;border-bottom:1px solid rgba(255,255,255,.06)"><span><b>' + x.k + '</b><div class="dim">' + esc(x.raw) + '</div></span><b class="num">' + (isNum(x.s) ? x.s : '–') + '</b></div>').join('') + '</div>' +
+    '<div class="card"><h3>Add test results</h3><div class="fgrid"><div><div class="flabel">Date</div><input class="inp" type="date" id="cp-day" value="' + todayISO() + '"></div>' + inp('grip', 'Grip kg (dynamometer)', lc.t_grip) + inp('hang', 'Dead hang seconds', lc.t_hang) + inp('5k', '5 km time (mm:ss)', lc.t_5k ? fmtMS(lc.t_5k) : '19:59') + inp('reach', 'Sit and reach cm', lc.t_reach) + '</div><button class="btn" style="margin-top:14px" data-act="savecaps">Save tests</button><div class="dim" style="margin-top:8px">Strength comes from your lift log, aerobic from Garmin and body composition from Body metrics, so those update by themselves.</div></div></div>' };
+}
+async function saveCaps() {
+  const num = id => { const x = parseFloat((($('#cp-' + id) || {}).value || '').trim().replace(',', '.')); return isFinite(x) ? x : null; };
+  const t5raw = (($('#cp-5k') || {}).value || '').trim(), mm = t5raw.match(/^(\d{1,2})[:.](\d{2})$/), t5 = mm ? +mm[1] * 60 + +mm[2] : null;
+  const day = ($('#cp-day') || {}).value || todayISO(), rows = S.model.body || [], prev = rows.find(r => r.day === day) || {}, c = Object.assign({}, prev.c || {});
+  const vals = { t_grip: num('grip'), t_hang: num('hang'), t_5k: t5, t_reach: num('reach') }; let any = false;
+  Object.keys(vals).forEach(k => { if (vals[k] != null) { c[k] = vals[k]; any = true; } });
+  if (!any) { toast(t5raw && !t5 ? 'Write the 5 km time as mm:ss' : 'Enter at least one test'); return; }
+  const row = { day, weight_kg: prev.weight_kg != null ? prev.weight_kg : null, bodyfat_pct: prev.bodyfat_pct != null ? prev.bodyfat_pct : null, height_cm: prev.height_cm != null ? prev.height_cm : latestHeight(S.model), c, source: prev.source || 'manual' };
+  try { if (S.source !== 'demo') await restWrite('body_metrics?on_conflict=day', 'POST', [row], 'resolution=merge-duplicates,return=minimal'); } catch (e) { toast(e.message); return; }
+  S.model.body = rows.filter(r => r.day !== day).concat([row]).sort((a, b) => (a.day < b.day ? -1 : 1));
+  if (S.source !== 'demo') store.set('model', S.model);
+  toast('Tests saved'); renderView(); refreshSheet();
+}
+
+
+/* ---------- exercise and stretch libraries ---------- */
+const LIB = {
+  shoulders: ['Overhead press', 'Push press', 'Z press', 'Seated dumbbell press', 'Arnold press', 'Landmine press', 'Machine shoulder press', 'Lateral raise', 'Cable lateral raise', 'Front raise', 'Rear delt fly', 'Reverse pec deck', 'Face pull', 'Upright row'],
+  chest: ['Bench press', 'Paused bench press', 'Close-grip bench press', 'Incline bench press', 'Decline bench press', 'Floor press', 'Dumbbell bench press', 'Incline dumbbell press', 'Machine chest press', 'Push-up', 'Weighted push-up', 'Dips', 'Weighted dips', 'Cable fly', 'Pec deck', 'Dumbbell fly'],
+  back: ['Deadlift', 'Sumo deadlift', 'Rack pull', 'Weighted pull-up', 'Pull-up', 'Chin-up', 'Lat pulldown', 'Barbell row', 'Pendlay row', 'Dumbbell row', 'Seal row', 'T-bar row', 'Seated cable row', 'Chest-supported row', 'Straight-arm pulldown', 'Shrug', 'Back extension', 'Good morning'],
+  legs: ['Back squat', 'Front squat', 'Pause squat', 'Box squat', 'Safety bar squat', 'Hack squat', 'Leg press', 'Bulgarian split squat', 'Walking lunge', 'Reverse lunge', 'Step-up', 'Romanian deadlift', 'Stiff-leg deadlift', 'Hip thrust', 'Glute bridge', 'Leg extension', 'Leg curl', 'Nordic curl', 'Hip adduction', 'Hip abduction', 'Standing calf raise', 'Seated calf raise', 'Box jump'],
+  arms: ['Barbell curl', 'EZ-bar curl', 'Dumbbell curl', 'Hammer curl', 'Incline dumbbell curl', 'Preacher curl', 'Cable curl', 'Triceps pushdown', 'Overhead triceps extension', 'Skull crusher', 'JM press', 'Diamond push-up'],
+  grip: ['Farmer carry', 'Suitcase carry', 'Dead hang', 'Plate pinch', 'Thick-bar hold', 'Fat-grip deadlift', 'Towel pull-up', 'Wrist curl', 'Reverse wrist curl', 'Gripper'],
+  abs: ['Hanging leg raise', 'Toes-to-bar', 'Ab wheel', 'Cable crunch', 'Plank', 'Side plank', 'Pallof press', 'Russian twist', 'Dragon flag', 'Dead bug', 'Decline sit-up'],
+  full: ['Power clean', 'Clean and jerk', 'Snatch', 'Kettlebell swing', 'Turkish get-up', 'Thruster', 'Burpee', 'Sled push', 'Sled pull', 'Sandbag carry', 'Atlas stone', 'Wall ball', 'Rowing machine', 'SkiErg', 'Assault bike'],
+};
+const EXGROUP = {}; Object.keys(LIB).forEach(g => LIB[g].forEach(n => { if (!EXGROUP[n]) EXGROUP[n] = g; }));
+const ALLEX = Object.keys(EXGROUP).sort((a, b) => a.localeCompare(b));
+Object.assign(EXMAP, {
+  'Push press': { shoulders: 1, triceps: .6, quads: .3 }, 'Z press': { shoulders: 1, triceps: .6, abs: .4 }, 'Paused bench press': { chest: 1, triceps: .6, shoulders: .5 }, 'Floor press': { chest: .8, triceps: .8 }, 'Incline dumbbell press': { chest: .9, shoulders: .6, triceps: .4 }, 'Weighted dips': { chest: .8, triceps: .9, shoulders: .4 }, 'Push-up': { chest: 1, triceps: .5, shoulders: .4 },
+  'Sumo deadlift': { glutes: 1, quads: .7, hamstrings: .8, lowerback: .8, upperback: .5, forearms: .6 }, 'Rack pull': { lowerback: 1, upperback: .8, glutes: .6, forearms: .7 }, 'Chin-up': { upperback: 1, biceps: .8, forearms: .4 }, 'Pendlay row': { upperback: 1, lowerback: .5, biceps: .4 }, 'Dumbbell row': { upperback: 1, biceps: .5 }, 'Shrug': { upperback: 1, forearms: .5 }, 'Back extension': { lowerback: 1, glutes: .6, hamstrings: .5 }, 'Good morning': { hamstrings: 1, lowerback: .9, glutes: .6 },
+  'Pause squat': { quads: 1, glutes: .8, lowerback: .4 }, 'Box squat': { quads: .9, glutes: .9, hamstrings: .4 }, 'Safety bar squat': { quads: 1, glutes: .7, upperback: .5 }, 'Hack squat': { quads: 1, glutes: .5 }, 'Walking lunge': { quads: 1, glutes: .9, hamstrings: .3 }, 'Hip thrust': { glutes: 1, hamstrings: .5 }, 'Nordic curl': { hamstrings: 1 }, 'Stiff-leg deadlift': { hamstrings: 1, glutes: .7, lowerback: .7 },
+  'Power clean': { quads: .7, glutes: .7, hamstrings: .6, upperback: .7, shoulders: .4 }, 'Kettlebell swing': { glutes: 1, hamstrings: .8, lowerback: .5, forearms: .4 }, 'Thruster': { quads: .9, shoulders: .8, glutes: .6 }, 'Toes-to-bar': { abs: 1, forearms: .4 }, 'Plate pinch': { forearms: 1 }, 'Wrist curl': { forearms: 1 }, 'Reverse wrist curl': { forearms: 1 }, 'Suitcase carry': { forearms: 1, abs: .6 },
+});
+Object.assign(GROUPMAP, { grip: { forearms: 1 }, full: { quads: .6, glutes: .6, hamstrings: .5, upperback: .6, shoulders: .4 } });
+const STRETCHES = [['Couch stretch', 'quads'], ['Standing quad stretch', 'quads'], ['Half-kneeling hip flexor stretch', 'quads'], ['Seated hamstring stretch', 'hamstrings'], ['Standing hamstring stretch', 'hamstrings'], ['Jefferson curl, light', 'hamstrings'],
+  ['Pigeon pose', 'glutes'], ['Figure-four stretch', 'glutes'], ['90/90 hip switch', 'glutes'], ['Deep squat hold', 'glutes'], ['Wall calf stretch', 'calves'], ['Bent-knee calf stretch', 'calves'], ['Downward dog', 'calves'],
+  ["Child's pose", 'lowerback'], ['Cat-cow', 'lowerback'], ['Knees to chest', 'lowerback'], ['Thread the needle', 'upperback'], ['Bench lat stretch', 'upperback'], ['Hanging lat stretch', 'upperback'],
+  ['Doorway chest stretch', 'chest'], ['Floor chest opener', 'chest'], ['Cross-body shoulder stretch', 'shoulders'], ['Sleeper stretch', 'shoulders'], ['Wall slides', 'shoulders'],
+  ['Overhead triceps stretch', 'triceps'], ['Wall biceps stretch', 'biceps'], ['Wrist flexor stretch', 'forearms'], ['Wrist extensor stretch', 'forearms'], ['Cobra stretch', 'abs'], ['Standing side bend', 'abs'], ["World's greatest stretch", 'quads']];
+const exMuscles = e => EXMAP[e.name] || GROUPMAP[e.group] || GROUPMAP[EXGROUP[e.name]] || {};
+function suggestStretches(m, L) {
+  const w = {}, addm = (map, f) => Object.keys(map).forEach(k => { w[k] = (w[k] || 0) + map[k] * f; });
+  (L ? L.ex : []).forEach(e => addm(exMuscles(e), 2));
+  if (L && L.cat === 'run') addm({ quads: 1, hamstrings: 1, calves: 1.2, glutes: .8 }, 2);
+  const st = muscleState(m); Object.keys(st).forEach(k => { if (st[k].level >= 0.25) w[k] = (w[k] || 0) + st[k].level; });
+  const order = Object.keys(w).sort((a, b) => w[b] - w[a]), out = [];
+  order.forEach(k => STRETCHES.filter(x => x[1] === k).slice(0, 2).forEach(x => { if (out.length < 6) out.push(x[0]); }));
+  return out.length ? out : ["World's greatest stretch", 'Cat-cow', 'Couch stretch', 'Doorway chest stretch'];
+}
+function filterList(listSel, q) {
+  const list = $(listSel); if (!list) return; const t = (q || '').trim().toLowerCase(); let shown = 0;
+  $$('[data-name]', list).forEach(b => { const ok = !t || b.dataset.name.toLowerCase().includes(t); b.style.display = ok ? '' : 'none'; if (ok) shown++; });
+  const none = $('.none', list); if (none) none.style.display = shown ? 'none' : '';
+}
+document.addEventListener('input', e => {
+  const t = e.target; if (!t || !t.id) return;
+  if (t.id === 'lg-search') { if (S.log) S.log.q = t.value; filterList('#lg-exlist', t.value); }
+  if (t.id === 'lg-ssearch') { if (S.log) S.log.sq = t.value; filterList('#lg-stlist', t.value); }
+  if (t.id === 'rec-search') filterList('#rec-list', t.value);
+});
+
+/* ---------- races and records ---------- */
+const EVENTS = CFG.EVENTS || [
+  { date: '2027-02-27', name: 'Strength record day', note: 'Deadlift 250, bench 120, overhead press 80, all-out maxes on the rest. Planned date.' },
+  { date: '2027-04-24', name: 'Lidingöloppet Vårmilen 5 km', note: 'An option for the sub-20 5 km attempt.', option: true },
+  { date: '2027-08-21', name: 'Tough Viking Stockholm 15 km', note: 'Ticket booked. Obstacle race at Kungl. Djurgården: running, grip and upper-body strength.' },
+  { date: '2027-09-25', name: 'Lidingöloppet 30 km', note: 'The 30 km sold out early in 2026, so register early.' },
+];
+function eventsCard(i) {
+  const today = todayISO(), up = EVENTS.filter(e => e.date >= today).sort((a, b) => (a.date < b.date ? -1 : 1));
+  if (!up.length) return '';
+  const dup = {}; up.forEach(e => { dup[e.date] = (dup[e.date] || 0) + 1; });
+  return '<div class="card" style="--i:' + i + '"><h3>Races and records</h3>' + up.map(e => { const dd = dayDiff(e.date, today), wk = Math.floor(dd / 7);
+    return '<div style="display:grid;grid-template-columns:62px 1fr;gap:12px;align-items:start;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.06)"><div style="text-align:center;border-radius:14px;background:rgba(255,255,255,.06);padding:6px 0"><div class="dim" style="font-size:10.5px;letter-spacing:.08em;text-transform:uppercase">' + MN[+e.date.slice(5, 7) - 1] + '</div><div style="font-family:var(--fd);font-size:22px;font-weight:700;line-height:1.1">' + (+e.date.slice(8)) + '</div></div><div><div style="font-weight:700">' + esc(e.name) + (e.option ? ' <span class="dim">(option)</span>' : '') + '</div><div class="dim">' + (wk >= 1 ? wk + ' weeks' : dd + ' days') + ' to go' + (dup[e.date] > 1 ? ' · <span style="color:var(--warn)">same day as another event</span>' : '') + '</div><div class="muted" style="font-size:12.5px;margin-top:2px">' + esc(e.note || '') + '</div></div></div>'; }).join('') + '<div class="dim" style="margin-top:8px">Dates from the organisers and race listings. The Season planner will plan training blocks and tapers around these.</div></div>';
+}
+
+/* ---------- personal records (all time) ---------- */
+function liftRecords(m) {
+  const R = {};
+  (m.tlog || []).forEach(t => (t.exercises || []).filter(e => e.kind !== 'stretch').forEach(e => e.sets.forEach(st => {
+    const v = e1rm(st.kg, st.reps), r = R[e.name] || (R[e.name] = { name: e.name, best: null, heavy: null });
+    if (v && (!r.best || v > r.best.e1)) r.best = { e1: v, kg: st.kg, reps: st.reps, day: t.day };
+    if (isNum(st.kg) && (!r.heavy || st.kg > r.heavy.kg || (st.kg === r.heavy.kg && (st.reps || 0) > (r.heavy.reps || 0)))) r.heavy = { kg: st.kg, reps: st.reps, day: t.day };
+  })));
+  return Object.values(R).filter(r => r.best || r.heavy).sort((a, b) => ((b.best ? b.best.e1 : 0) - (a.best ? a.best.e1 : 0)));
+}
+function recordsCard() {
+  const recs = liftRecords(S.model); if (!recs.length) return '';
+  return '<div class="card" style="--i:1.68"><h3>Personal records · all time</h3><input class="inp" id="rec-search" placeholder="Search your lifts" autocomplete="off"><div id="rec-list" style="max-height:300px;overflow-y:auto;margin-top:8px">' + recs.map(r => '<div data-name="' + esc(r.name) + '" data-open="lift:' + esc(r.name) + '" role="button" class="tap" style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;min-height:48px;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer"><div><b>' + esc(r.name) + '</b><div class="dim">' + (r.heavy ? 'Heaviest ' + r.heavy.kg + ' kg × ' + r.heavy.reps + ' · ' + fmtDate(r.heavy.day) : '') + '</div></div><div style="text-align:right"><b class="num">' + (r.best ? Math.round(r.best.e1) + ' kg' : '–') + '</b><div class="dim">est. max</div></div></div>').join('') + '<div class="none muted" style="display:none;padding:10px 0">No lift matches.</div></div><div class="dim" style="margin-top:8px">Records never reset between seasons. Tap a lift for its full history.</div></div>';
+}
+function sheetLift(name) {
+  const m = S.model, ss = liftSessions(m, name), r = liftRecords(m).find(x => x.name === name);
+  const rows = []; (m.tlog || []).forEach(t => (t.exercises || []).filter(e => e.name === name).forEach(e => rows.push({ day: t.day, sets: e.sets })));
+  rows.sort((a, b) => (a.day < b.day ? 1 : -1));
+  return { title: name, html: '<div class="stack"><div class="card"><div class="stats3"><div><b>' + (r && r.best ? Math.round(r.best.e1) : '–') + '</b><span>Est. max kg</span></div><div><b>' + (r && r.heavy ? r.heavy.kg : '–') + '</b><span>Heaviest kg</span></div><div><b>' + rows.length + '</b><span>Sessions</span></div></div></div>' +
+    (ss.length >= 2 ? '<div class="card"><h3>Estimated max per session</h3>' + lineChart({ pts: ss.map(x => ({ label: fmtDay(x.day), v: Math.round(x.e1) })), fmt: v => Math.round(v) + ' kg', ax: v => Math.round(v), color: '#7a9bff' }) + '</div>' : '') +
+    '<div class="card"><h3>History</h3><table class="tbl">' + rows.map(x => '<tr><td>' + fmtDate(x.day) + '</td><td>' + x.sets.map(st => (isNum(st.kg) ? st.kg : '–') + '×' + (isNum(st.reps) ? st.reps : '–')).join(', ') + '</td></tr>').join('') + '</table></div></div>' };
+}
+
 /* ---------- export for Claude (no AI calls: you paste the file into a chat) ---------- */
-const GOALS = CFG.GOALS || ['Stockholm Half Marathon under 1:40', '5 km under 20:00', 'Tough Viking Stockholm in August', 'Lidingöloppet', 'February strength records: deadlift 250 kg, bench press 120 kg, overhead press 80 kg, all-out maxes on the other lifts', 'After February: leaner, more grip strength and mobility, summer shape'];
+const GOALS = CFG.GOALS || ['Half marathon under 1:40 (time goal, no race booked yet)', '5 km under 20:00', 'Tough Viking Stockholm 15 km on 21 August (ticket booked)', 'Lidingöloppet', 'February strength records: deadlift 250 kg, bench press 120 kg, overhead press 80 kg, all-out maxes on the other lifts', 'After February: leaner, more grip strength and mobility, summer shape'];
 function exportMarkdown() {
   const m = S.model, ev = S.ev, set = zsel(), B = set.bounds, L = [], days = m.days.slice(-60);
   const f = v => (isNum(v) ? String(Math.round(v * 10) / 10) : '');
   L.push('# Pulse export · ' + todayISO(), '', 'Personal training and recovery data from Pulse: Garmin Forerunner 55 (sleep, resting HR, Body Battery, stress, workouts with per-second heart rate), Lock-in Tracker (session RPE), and manual logs. Please review it as a coach: what is working, what limits progress toward the goals, and what to change in the next 2 to 4 weeks. Say where the data is too thin to conclude.', '');
-  L.push('## Goals', ...GOALS.map(g => '- ' + g), '- Trains by feel; sessions focus on the core lift of the day or general strength and hypertrophy; running builds toward the race goals.', '');
+  L.push('## Goals', ...GOALS.map(g => '- ' + g), ...EVENTS.map(e => '- Event ' + e.date + ': ' + e.name + (e.note ? ' (' + e.note + ')' : '')), '- Trains by feel; sessions focus on the core lift of the day or general strength and hypertrophy; running builds toward the race goals.', '');
   L.push('## Settings', '- Heart rate zones: ' + set.name + ' (' + set.note + ')' + (B ? ': ' + ZNAME.map((n, i) => 'Z' + (i + 1) + ' ' + zoneRange(i, B)).join(', ') : ''), '- Max HR ' + MAXHR + ', resting HR ' + RESTHR + ', threshold estimate ' + LTHR, '- Phase: ' + phaseInfo(todayISO()).p.name + ' · season ' + seasonName(seasonOf(todayISO())), '');
   if (ev) L.push('## Today', '- Verdict: ' + (ev.tier ? TIERS[ev.tier].name : 'calibrating') + ' · ' + ev.reason, '- Suggested session: ' + prescribe(ev, m).head + ' (' + prescribe(ev, m).short + ')', '');
   L.push('## Daily data (last ' + days.length + ' days)', '', '| Date | Resting HR | Sleep h | Deep min | REM min | Bedtime | BB peak | Stress | Sleep breaths/min | HR load | Sessions | Lock-in RPE |', '|---|---|---|---|---|---|---|---|---|---|---|---|');
@@ -410,8 +680,10 @@ function exportMarkdown() {
   L.push('', '## Workouts (last 60 days, zone minutes Z1..Z5 with the zones above)', '');
   m.acts.filter(a => a.date >= addDays(todayISO(), -60)).slice().reverse().forEach(a => { const h = m.hr && m.hr[a.id], rs = rpeOf(m, a.id);
     L.push('- ' + a.date + ' · ' + actLabel(a) + ' · ' + Math.round((a.dur || 0) / 60) + ' min' + (a.dist ? ' · ' + (a.dist / 1000).toFixed(1) + ' km' : '') + ' · avg HR ' + f(a.avgHr) + ', max ' + f(a.maxHr) + ' · zones ' + a.zones.map(z => Math.round(z / 60)).join('/') + ' min · load ' + a.load + (rs ? ' · RPE ' + rs.entry.rpe : '') + (h && h.best && h.best['1200'] ? ' · best 20 min HR ' + Math.round(h.best['1200']) : '')); });
-  if ((m.tlog || []).length) { L.push('', '## Lift log', ''); m.tlog.slice(-40).forEach(t => L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + t.exercises.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; '))); }
+  if ((m.tlog || []).length) { L.push('', '## Lift log', ''); m.tlog.slice(-40).forEach(t => { const lifts = t.exercises.filter(e => e.kind !== 'stretch'), str = t.exercises.filter(e => e.kind === 'stretch'); L.push('- ' + t.day + ' (' + catText(t.category) + (isNum(t.rpe) ? ', RPE ' + t.rpe : '') + '): ' + lifts.map(e => e.name + ' ' + e.sets.map(st => (isNum(st.kg) ? st.kg : '?') + 'kg×' + (isNum(st.reps) ? st.reps : '?')).join(', ')).join('; ') + (str.length ? (lifts.length ? '; ' : '') + 'stretches: ' + str.map(e => e.name).join(', ') : '')); }); }
   if ((m.body || []).length) { L.push('', '## Body measurements', ''); m.body.slice(-20).forEach(r => L.push('- ' + r.day + ': ' + [isNum(r.weight_kg) ? r.weight_kg + ' kg' : '', isNum(r.bodyfat_pct) ? r.bodyfat_pct + '% fat' : ''].filter(Boolean).concat(Object.keys(r.c || {}).map(k => k + ' ' + r.c[k] + ' cm')).join(', '))); }
+  L.push('', '## Capabilities', ...capScores(m).map(x => '- ' + x.k + ': ' + (isNum(x.s) ? x.s + '/100' : 'not scored') + ' (' + x.raw + ')'));
+  const ms = muscleState(m); L.push('', '## Muscle readiness now', '- ' + Object.keys(MUSCLES).map(x => MUSCLES[x] + ' ' + levelWord(ms[x].level).toLowerCase() + (ms[x].hours ? ' (' + ms[x].hours + ' h)' : '')).join(', '));
   if (m.crew && m.crew.state === 'ok') { const c = crewStats(m, seasonOf(todayISO())); L.push('', '## Crew (' + seasonName(c.n) + ')', '- Rank ' + c.rank + ' of ' + PEOPLE.length + ', ' + c.me.sessions + ' sessions, ' + c.me.last7 + ' of the last 7 days trained'); }
   return L.join('\n') + '\n';
 }
@@ -749,10 +1021,11 @@ function demoModel(tier) {
   mm.lockin.entries.forEach(e => crow.push({ id: e.id, person_index: 0, day_key: zkey(e.date), rpe: e.rpe, category: e.cat === 'run' ? 'run:long' : e.cat, season: seasonOf(e.date) }));
   for (let k = 45; k >= 0; k--) { const dd = addDays(today, -k); for (let p = 1; p < 10; p++) if (rnd() < prob[p]) crow.push({ id: 'c' + k + '_' + p, person_index: p, day_key: zkey(dd), rpe: Math.round(4 + rnd() * 5), category: rnd() < .55 ? 'gym' : 'run', season: seasonOf(dd) }); }
   mm.crew = { state: 'ok', rows: crow };
-  mm.tlog = [];
+  mm.tlog = [{ day: addDays(today, -1), lockin_id: 'ly', category: 'gym', rpe: 9, exercises: [{ group: 'legs', name: 'Back squat', sets: [{ kg: 150, reps: 5 }, { kg: 150, reps: 5 }, { kg: 150, reps: 5 }, { kg: 150, reps: 5 }, { kg: 150, reps: 4 }] }, { group: 'legs', name: 'Romanian deadlift', sets: [{ kg: 140, reps: 8 }, { kg: 140, reps: 8 }, { kg: 140, reps: 8 }] }, { group: 'arms', name: 'Barbell curl', sets: [{ kg: 40, reps: 10 }, { kg: 40, reps: 10 }] }] }];
   for (let k = 40; k >= 1; k -= 5) { const dd = addDays(today, -k), t = (40 - k) / 40; mm.tlog.push({ day: dd, lockin_id: 'l' + k, category: 'gym', rpe: 8, exercises: [{ group: 'legs', name: 'Deadlift', sets: [{ kg: Math.round(200 + t * 15), reps: 3 }, { kg: Math.round(200 + t * 15), reps: 3 }] }, { group: 'chest', name: 'Bench press', sets: [{ kg: Math.round(95 + t * 7.5), reps: 5 }, { kg: Math.round(95 + t * 7.5), reps: 4 }] }, { group: 'shoulders', name: 'Overhead press', sets: [{ kg: Math.round(57 + t * 5), reps: 5 }] }] }); }
   mm.body = [];
   for (let w = 9; w >= 0; w--) { const dd = addDays(today, -7 * w), t = 9 - w; mm.body.push({ day: dd, weight_kg: +(81.6 + t * 0.15 + g() * 0.15).toFixed(1), bodyfat_pct: +(14.6 + t * 0.03 + g() * 0.2).toFixed(1), height_cm: 181, c: { neck: 38, shoulders: +(121 + t * 0.1).toFixed(1), chest: +(100 + t * 0.2).toFixed(1), waist: +(82 + t * 0.05 + g() * 0.2).toFixed(1), hips: 98, bicepL: +(35.6 + t * 0.08).toFixed(1), bicepR: +(36 + t * 0.08).toFixed(1), thighL: +(58 + t * 0.12).toFixed(1), thighR: +(58.4 + t * 0.12).toFixed(1), calfL: 38, calfR: 38.2 }, source: 'manual' }); }
+  Object.assign(mm.body[0].c, { t_grip: 52, t_hang: 50, t_5k: 1310, t_reach: 4 }); Object.assign(mm.body[mm.body.length - 1].c, { t_grip: 56, t_hang: 62, t_5k: 1265, t_reach: 6 });
   mm.hr = {};
   const GR = [[97, 115], [116, 135], [136, 154], [155, 174], [175, 194]];
   acts.forEach(p => {
@@ -1065,6 +1338,9 @@ function renderView() {
 }
 function post(el) {
   bindCharts(el);
+  const q1 = $('#lg-search', el); if (q1 && q1.value) filterList('#lg-exlist', q1.value);
+  const q2 = $('#lg-ssearch', el); if (q2 && q2.value) filterList('#lg-stlist', q2.value);
+  $$('canvas[data-body3d]', el).forEach(cv => { try { initBody3D(cv); } catch (e) { /* drawing is optional */ } });
   if (!matchMedia('(prefers-reduced-motion:reduce)').matches) $$('.cn', el).forEach(n => {
     const to = parseFloat(n.dataset.count), t0 = performance.now();
     (function f(t) { const k = clamp((t - t0) / 800, 0, 1), e = 1 - Math.pow(1 - k, 3); n.textContent = Math.round(to * e); if (k < 1) requestAnimationFrame(f); })(t0);
@@ -1199,7 +1475,11 @@ function viewTraining() {
   h += '<div class="card" style="--i:1"><h3>Weekly load</h3>' + barChart({ items, h: 160, color: '#7a7cff', target: ev.week.target, fmt: v => v + ' load' }) + '<div class="muted" style="margin-top:8px">Load = minutes in each heart rate zone multiplied by the zone number (Edwards method). Your own pattern matters more than the absolute number.</div></div>';
   h += '<div class="card" style="--i:1.5"><h3>Intensity · endurance</h3>' + (function () { const zs = zoneStats(m, ev.day.date); return zoneRows(zs.d28) + '<div style="height:12px"></div>' + zoneChart(zs.weeks) + '<div style="margin-top:10px">' + zoneInsights(zs).map(x => '<div class="ins"><span>' + x.ico + '</span><div>' + esc(x.text) + '</div></div>').join('') + '</div>'; })() + '</div>';
   h += calibCard();
+  h += muscleCard();
   h += liftCard();
+  h += liftProgressCard();
+  h += recordsCard();
+  h += capsCard();
   h += rpeCard();
   const vo = m.days.filter(d => isNum(d.vo2));
   if (vo.length >= 2) h += '<div class="card" style="--i:2"><div class="row"><div><div class="eyebrow">VO₂ max</div><div class="big num" style="margin-top:6px">' + vo[vo.length - 1].vo2 + '</div></div><div style="width:150px">' + spark(vo.map(d => d.vo2), { color: '#34f5c5' }) + '</div></div></div>';
@@ -1271,7 +1551,7 @@ function sheetSettings() {
     '<div class="card why"><h3>Rule constants</h3>Baseline window ' + RULES.window + ' days · flag at ' + RULES.zFlag + ' robust SD · preview from day ' + RULES.minPreview + ' · live from day ' + RULES.minLive + '. Edit RULES at the top of app.js to tune.</div></div>' };
 }
 function buildSheet(key) {
-  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key === 'log' ? sheetLog() : key === 'crew' ? sheetCrew() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
+  return key === 'verdict' ? sheetVerdict() : key === 'plan' ? sheetPlan() : key === 'settings' ? sheetSettings() : key === 'zones' ? sheetZones() : key === 'rx' ? sheetRx() : key === 'body' ? sheetBody() : key === 'log' ? sheetLog() : key === 'caps' ? sheetCaps() : key.startsWith('lift:') ? sheetLift(key.slice(5)) : key === 'crew' ? sheetCrew() : key.startsWith('day:') ? sheetDay(key.slice(4)) : key.startsWith('act:') ? sheetAct(key.slice(4)) : SIGK[key] ? sheetSignal(key) : null;
 }
 function refreshSheet() {
   if (!S.sheet) return; const o = buildSheet(S.sheet), sh = $('#sheet'); if (!o || !sh) return;
@@ -1485,6 +1765,7 @@ function viewPlan() {
   h += '<div class="card" style="--i:1"><div class="row"><div class="eyebrow">Capacity today</div><span class="chip" style="padding:4px 10px">' + (ev.tier ? TIERS[ev.tier].name : 'Learning') + '</span></div><div class="big" style="margin:8px 0 4px">' + cap[0] + '</div><div class="muted">' + cap[1] + '</div><div class="stats3"><div><b>' + (isNum(bb.bbNow) && bb.date === todayISO() ? Math.round(bb.bbNow) : '–') + '</b><span>Battery now</span></div><div><b>' + (isNum(bb.bbMax) ? Math.round(bb.bbMax) : '–') + '</b><span>Peak</span></div><div><b>' + pw.wk.done + '</b><span>Load this week</span></div></div>' +
     '<div class="muted" style="margin-top:10px">' + (pw.wk.target ? 'Typical week ' + pw.wk.target + '. ' + (pw.pace == null ? '' : pw.pace > 1.3 ? 'You are ahead of your usual pace.' : pw.pace < 0.6 ? 'You are behind your usual pace, so there is room for a quality session.' : 'You are on your usual pace.') : 'Your typical week appears after about two full weeks of training.') + '</div></div>';
   h += '<div class="card" style="--i:2"><h3>This week</h3>' + pw.days.map(d => dayRow(d)).join('') + '</div>';
+  h += eventsCard(2.5);
   const tot = Math.max(pw.doneS + pw.planned, pw.typS || 0, 1);
   h += '<div class="card" style="--i:3"><h3>RPE load budget</h3><div class="row" style="align-items:baseline"><div class="big num">' + (pw.doneS + pw.planned) + '</div><div class="muted">' + (pw.typS ? 'typical ' + Math.round(pw.typS) : 'typical week unlocks later') + '</div></div><div class="bar"><i style="width:' + clamp((pw.doneS + pw.planned) / tot * 100, 3, 100) + '%"></i></div><div class="muted">Done ' + pw.doneS + ' (RPE times minutes, from sessions you logged) plus ' + pw.planned + ' planned. This is a rough guide: lifting load counts only when your logged RPE matches a watch session.</div></div>';
   h += phaseCheck(m, ph);
@@ -1551,6 +1832,7 @@ function act(a, t) {
   else if (a === 'crewseason') { S.crewSeason = +t.dataset.v; refreshSheet(); }
   else if (a === 'layout') { store.set('layout', t.dataset.v); applyLayout(); renderView(); refreshSheet(); }
   else if (a === 'exportmd') downloadExport();
+  else if (a === 'savecaps') saveCaps();
   else if (a === 'copymd') copyExport();
   else if (a === 'bodymetric') { S.bodyMetric = t.dataset.v; refreshSheet(); }
   else if (a === 'estbf') estimateBF();
